@@ -316,8 +316,9 @@ fn published(dir: Option<&str>, keys: &[String]) -> Result<Option<CatalogIndex>,
         .filter_map(|k| kalzit_plugin_tool::public_key(k).ok())
         .any(|key| verify_signature(&index, &sig, &key).is_ok());
     if !known {
-        return Err("the published catalog is not signed with a key of this registry; find out why before publishing"
-            .into());
+        return Err(
+            "the published catalog is not signed with a key of this registry; find out why before publishing".into()
+        );
     }
     serde_json::from_slice(&index).map(Some).map_err(|e| format!("the published catalog: {e}"))
 }
@@ -683,7 +684,8 @@ mod tests {
         std::fs::write(dir.join("catalog.json"), &bytes).unwrap();
         assert!(published(at, std::slice::from_ref(&public)).is_err(), "no signature");
         let signature = ed25519_dalek::Signer::sign(&key, &signing::catalog_message(&bytes));
-        let sig = json!({ "keyId": signing::key_id(&key.verifying_key()), "signature": BASE64.encode(signature.to_bytes()) });
+        let sig =
+            json!({ "keyId": signing::key_id(&key.verifying_key()), "signature": BASE64.encode(signature.to_bytes()) });
         std::fs::write(dir.join("catalog.json.sig"), sig.to_string()).unwrap();
         assert_eq!(published(at, std::slice::from_ref(&public)).unwrap().unwrap().sequence, 10);
         assert!(published(at, &[registry::KALZIT_PLUGIN_KEYS[0].to_string()]).is_err(), "another key");
