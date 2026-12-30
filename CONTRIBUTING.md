@@ -1,7 +1,7 @@
 # Submitting a plugin
 
 This repository is the registry of community plugins for
-[Kalzit](https://github.com/MouseWerk/Kalzit). Every plugin in it is listed in the signed catalog
+[Kalzit](https://github.com/Kalzit-dev/Kalzit). Every plugin in it is listed in the signed catalog
 that Kalzit reads and in the plugin store on the Kalzit website. A plugin stays in your own
 repository: the registry only points at its releases.
 
@@ -17,7 +17,7 @@ How a plugin gets in:
 
 ## Before you start
 
-- Read [docs/plugins/authoring.md](https://github.com/MouseWerk/Kalzit/blob/main/docs/plugins/authoring.md)
+- Read [docs/plugins/authoring.md](https://github.com/Kalzit-dev/Kalzit/blob/main/docs/plugins/authoring.md)
   in the Kalzit repository: how to write a data source or panel plugin and how to package it with
   `kalzit-plugin`.
 - Pick an id in reverse domain notation of a domain or account you control, such as
@@ -147,7 +147,7 @@ tools/registry/target/release/kalzit-registry check --packages packages
 The catalog is signed with an Ed25519 key of its own, which exists only in the `catalog-signing`
 environment of this repository. Only the owner creates and handles it.
 
-1. Create the key on a trusted machine with `kalzit-sign` from a checkout of MouseWerk/Kalzit
+1. Create the key on a trusted machine with `kalzit-sign` from a checkout of Kalzit-dev/Kalzit
    (the same tool and format as the release key: 32 bytes in base64 in a file only you can read):
 
    ```sh
@@ -158,7 +158,7 @@ environment of this repository. Only the owner creates and handles it.
 2. Store it straight from the file as the environment secret:
 
    ```sh
-   gh secret set KALZIT_CATALOG_SIGNING_KEY --env catalog-signing --repo MouseWerk/kalzit-plugins < catalog-signing.key
+   gh secret set KALZIT_CATALOG_SIGNING_KEY --env catalog-signing --repo Kalzit-dev/kalzit-plugins < catalog-signing.key
    ```
 
    Keep an encrypted offline copy, then delete the file.
@@ -166,7 +166,7 @@ environment of this repository. Only the owner creates and handles it.
    The signing job refuses a secret that does not belong to this key.
 4. In Kalzit: Administration, Plugins, Signature and trust, Add key with this public key (check
    the key id), then Allow for the catalog. In the Catalog tab enter
-   `https://mousewerk.github.io/kalzit-plugins/catalog.json` as the address, switch it on and load
+   `https://kalzit-dev.github.io/kalzit-plugins/catalog.json` as the address, switch it on and load
    it. Kalzit's own plugins (`dev.kalzit.*`) are signed with Kalzit's compiled plugin key; a
    community plugin installs once its publisher key from `publishers/` is trusted the same way.
 

@@ -42,7 +42,7 @@ use crate::registry::{CATEGORIES, Problems, Registry, VersionEntry, revocations_
 /// runs at least twice a month, so a missed run leaves time.
 const VALIDITY_SECS: u64 = 30 * 24 * 3600;
 
-const REGISTRY_URL: &str = "https://github.com/MouseWerk/kalzit-plugins";
+const REGISTRY_URL: &str = "https://github.com/Kalzit-dev/kalzit-plugins";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -201,6 +201,7 @@ fn entry_for(registry: &Registry, id: &str, v: &VersionEntry) -> CatalogEntry {
         description: Some(f.description.en.clone()),
         publisher: Some(f.author.clone()),
         network: v.network.clone(),
+        categories: vec![f.category.clone()],
     }
 }
 

@@ -1,5 +1,5 @@
 //! Checks one downloaded package against its registry entry, the way Kalzit checks a package
-//! from the catalog before it installs it (MouseWerk/Kalzit server/src/plugins/catalog.rs,
+//! from the catalog before it installs it (Kalzit-dev/Kalzit server/src/plugins/catalog.rs,
 //! `download` and `compare`, and docs/api/plugins.md, "Packages"). The package is only read as a
 //! zip file: no plugin code runs.
 

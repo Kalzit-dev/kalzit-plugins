@@ -1,9 +1,9 @@
 # Kalzit plugins
 
-The registry of community plugins for [Kalzit](https://github.com/MouseWerk/Kalzit) and the
+The registry of community plugins for [Kalzit](https://github.com/Kalzit-dev/Kalzit) and the
 source of the signed plugin catalog that Kalzit reads.
 
-**Catalog address for Kalzit:** `https://mousewerk.github.io/kalzit-plugins/catalog.json`
+**Catalog address for Kalzit:** `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`
 (Administration, Plugins, Catalog). The signature is next to it at the same address with `.sig`
 appended.
 

@@ -12,10 +12,21 @@ use kalzit_plugin_api::catalog::Revocation;
 use kalzit_plugin_api::signing::key_id;
 use serde::Deserialize;
 
-/// The store's categories, in the order the website lists them.
-pub const CATEGORIES: &[&str] = &["databases", "metrics-and-logs", "files-and-apis", "visualization", "utilities"];
+/// The store's categories, in the order the website lists them: the ones Kalzit's catalog tab
+/// names (ui/src/features/plugins/CatalogTab.tsx, `CATEGORY_NAMES`).
+pub const CATEGORIES: &[&str] = &[
+    "databases",
+    "metrics-and-logs",
+    "cloud-and-saas",
+    "files-and-apis",
+    "visualization",
+    "charts",
+    "maps",
+    "tables-and-text",
+    "utilities",
+];
 
-/// Kalzit's own plugin public keys (MouseWerk/Kalzit server/src/plugins/package.rs,
+/// Kalzit's own plugin public keys (Kalzit-dev/Kalzit server/src/plugins/package.rs,
 /// `COMPILED_KALZIT_KEYS`): ids under `io.kalzit.` and `dev.kalzit.` need one of them.
 pub const KALZIT_PLUGIN_KEYS: &[&str] =
     &["6RZV2LeoOy9gDyW7Izi8OXRoDbMjsWQ3FiZabeC4D6c=", "t0SLQ6UM+XNRoqJJai/6aSx8t8ITdjIz3uL7tuv0gh8="];
@@ -807,9 +818,15 @@ impl Registry {
                 problems.add(format!("plugins/{id}: the kind of a published plugin does not change"));
             }
             if new.versions.len() < old.versions.len() || new.versions[..old.versions.len()] != old.versions[..] {
-                problems.add(format!(
-                    "plugins/{id}: published versions stay as they are; new versions are added at the end"
-                ));
+                // Without a catalog key nothing was ever signed or published, so an entry can
+                // still be corrected. From the change that adds the key on, versions are fixed.
+                if base.catalog_key.is_none() && self.catalog_key.is_none() {
+                    attention.push(format!("plugins/{id}: a version changes before the first catalog is published"));
+                } else {
+                    problems.add(format!(
+                        "plugins/{id}: published versions stay as they are; new versions are added at the end"
+                    ));
+                }
             }
             for (field, a, b) in [
                 ("name", Some(&old.name), Some(&new.name)),
@@ -998,6 +1015,38 @@ mod tests {
             "https://github.com/a/b/releases/download/v1/x%zz",
         ] {
             assert_eq!(normalized_url(bad), None, "{bad}");
+        }
+    }
+
+    /// The registry of this repository, with the first plugin's first version changed.
+    fn with_changed_version(root: &Path) -> (Registry, Registry) {
+        let base = Registry::load(root, i64::MAX / 2, &mut Problems::default());
+        let mut changed = Registry::load(root, i64::MAX / 2, &mut Problems::default());
+        changed.plugins.values_mut().next().expect("a plugin").file.versions[0].size += 1;
+        (base, changed)
+    }
+
+    #[test]
+    fn versions_are_fixed_once_there_is_a_catalog_key() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let key = Some(KALZIT_PLUGIN_KEYS[0].to_string());
+        for (base_key, new_key, refused) in
+            [(None, None, false), (None, key.clone(), true), (key.clone(), key.clone(), true)]
+        {
+            let (mut base, mut changed) = with_changed_version(&root);
+            base.catalog_key = base_key;
+            changed.catalog_key = new_key;
+            let (mut problems, mut attention) = (Problems::default(), Vec::new());
+            changed.compare_with_base(&base, &mut problems, &mut attention);
+            assert_eq!(problems.0.iter().any(|p| p.contains("published versions stay")), refused, "{:?}", problems.0);
+            assert_eq!(attention.iter().any(|a| a.contains("before the first catalog")), !refused, "{attention:?}");
+        }
+    }
+
+    #[test]
+    fn categories_are_ones_kalzit_takes() {
+        for c in CATEGORIES {
+            assert!(kalzit_plugin_api::catalog::valid_category(c), "{c}");
         }
     }
 

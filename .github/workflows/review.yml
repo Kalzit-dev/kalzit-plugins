@@ -68,9 +68,9 @@ jobs:
               echo "::warning title=Needs the owner's attention::$path changes"
             done
           fi
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10; Kalzit 0.9.0 is built with this Rust
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
       - name: Flags from main's tool
         run: |
           set -uo pipefail

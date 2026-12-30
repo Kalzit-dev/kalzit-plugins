@@ -1,7 +1,7 @@
 name: Publish
 
 # Builds the catalog index from main, signs it with the catalog key and publishes it on GitHub
-# Pages at https://mousewerk.github.io/kalzit-plugins/catalog.json, with catalog.json.sig next to
+# Pages at https://kalzit-dev.github.io/kalzit-plugins/catalog.json, with catalog.json.sig next to
 # it (the address Kalzit reads, setting plugins.catalog_url), the store data for the website
 # (store.json), the screenshots and the publisher keys.
 #
@@ -42,7 +42,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  SITE_URL: https://mousewerk.github.io/kalzit-plugins
+  SITE_URL: https://kalzit-dev.github.io/kalzit-plugins
 
 jobs:
   # Checks the registry and the packages that are new, and builds the site, unsigned. No secret.
@@ -67,9 +67,9 @@ jobs:
             echo "::error::keys/catalog.pub is missing: the owner sets up the catalog key first (CONTRIBUTING.md, \"Catalog key\")"
             exit 1
           fi
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10; Kalzit 0.9.0 is built with this Rust
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
       - run: cargo build --release --locked --manifest-path tools/registry/Cargo.toml
       - name: Published catalog
         run: |
@@ -148,9 +148,9 @@ jobs:
           cd site
           printf '%s\n' "$SUMS" | sha256sum -c -
           test "$(find . -type f | wc -l)" -eq "$(printf '%s\n' "$SUMS" | grep -c .)"
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10; Kalzit 0.9.0 is built with this Rust
         with:
-          toolchain: stable
+          toolchain: "1.101.0"
       # Only the small signer crate is built next to the key.
       - run: cargo build --release --locked --manifest-path signer/Cargo.toml
       - name: Sign

@@ -4,7 +4,7 @@
 //! kalzit-catalog-signer <catalog.json> <keys/catalog.pub> <catalog.json.sig>
 //! ```
 //!
-//! Signs the index's exact bytes in Kalzit's catalog context (MouseWerk/Kalzit
+//! Signs the index's exact bytes in Kalzit's catalog context (Kalzit-dev/Kalzit
 //! plugin-api/src/signing.rs, `CATALOG_CONTEXT`) with the key in the environment variable
 //! `KALZIT_CATALOG_SIGNING_KEY` (32 bytes in base64, as `kalzit-sign keygen` writes them), and
 //! writes the signature file Kalzit reads next to the index: `{ "keyId", "signature" }`. The key
