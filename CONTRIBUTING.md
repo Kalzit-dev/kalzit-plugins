@@ -164,6 +164,8 @@ environment of this repository. Only the owner creates and handles it.
 4. After the merge, read the summary of the waiting run of the Publish workflow (its `build` job lists
    what changed since the last publication) and approve it. The catalog is then at
    `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`.
+5. The Kalzit website shows a catalog only when it is signed with the key pinned there
+   (`src/config/store-pin.ts` in its repository). Pin it now, and again after a rotation.
 
 The index is valid for 30 days. The workflow runs every Monday and after each merge, and each run
 waits for the owner's approval; a newer run replaces one that still waits. The Catalog expiry workflow
