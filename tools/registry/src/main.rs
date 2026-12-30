@@ -3,8 +3,8 @@
 //! ```text
 //! kalzit-registry fetch-list [--root .] [--previous <dir>]
 //! kalzit-registry check [--root .] [--base <dir>] [--previous <dir>] [--packages <dir>]
-//! kalzit-registry build [--root .] --packages <dir> --out <dir> --site-url <https url> [--previous <dir>] [--now <unix secs>]
-//! kalzit-registry verify-catalog --index <file> --signature <file> --public-key-file <file> [--now <unix secs>]
+//! kalzit-registry build [--root .] --packages <dir> --out <dir> --site-url <https url> [--previous <dir>] [--commit <sha>] [--now <unix secs>]
+//! kalzit-registry verify-catalog --index <file> --signature <file> --public-key-file <file> [--previous <dir>] [--now <unix secs>]
 //! ```
 //!
 //! Packages are checked once: a version is downloaded and checked when it is neither revoked nor
@@ -17,8 +17,11 @@
 //! `fetch-list` prints `<sha256> <size> <url>` per package to download. `check` checks the
 //! registry files, the rules against `--base` (a checkout of main), and the downloaded packages
 //! (`<packages>/<sha256>`). `build` checks everything and writes the catalog index, the store
-//! data, the screenshots and the publisher keys into `--out`. `verify-catalog` checks a signed
-//! index the way Kalzit does before the site is published.
+//! data (with `--commit`, the commit it was built from), the screenshots and the publisher keys into
+//! `--out`. `verify-catalog` checks a signed index the way Kalzit does before the site is published.
+//!
+//! Both refuse to go back behind the published catalog (`follows`): a new index keeps every version
+//! and every revocation the published one lists, and its sequence is higher.
 
 mod package;
 mod registry;
@@ -39,7 +42,7 @@ use sha2::{Digest, Sha256};
 use crate::registry::{CATEGORIES, Problems, Registry, VersionEntry, revocations_of};
 
 /// How long a published index stays valid. Kalzit takes at most 31 days; the publish workflow
-/// runs at least twice a month, so a missed run leaves time.
+/// runs every week, so three missed runs in a row leave the catalog valid.
 const VALIDITY_SECS: u64 = 30 * 24 * 3600;
 
 const REGISTRY_URL: &str = "https://github.com/Kalzit-dev/kalzit-plugins";
@@ -125,11 +128,11 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "build" => {
-            let o = Options::parse(rest, &["root", "packages", "out", "site-url", "previous", "now"])?;
+            let o = Options::parse(rest, &["root", "packages", "out", "site-url", "previous", "commit", "now"])?;
             build(&o)
         }
         "verify-catalog" => {
-            let o = Options::parse(rest, &["index", "signature", "public-key-file", "now"])?;
+            let o = Options::parse(rest, &["index", "signature", "public-key-file", "previous", "now"])?;
             verify_catalog(&o)
         }
         other => Err(format!("unknown command {other}; {usage}")),
@@ -297,6 +300,52 @@ impl Previous {
     }
 }
 
+/// The catalog published last, to compare a new index with; `None` when nothing was published yet.
+/// Unlike [`Previous`], it is never set aside: one that does not verify with the catalog key or a
+/// former one stops the publication.
+fn published(dir: Option<&str>, keys: &[String]) -> Result<Option<CatalogIndex>, String> {
+    let Some(dir) = dir.map(Path::new) else { return Ok(None) };
+    let path = dir.join("catalog.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let index = std::fs::read(&path).map_err(|e| format!("the published catalog: {e}"))?;
+    let sig = std::fs::read(dir.join("catalog.json.sig")).map_err(|e| format!("the published signature: {e}"))?;
+    let known = keys
+        .iter()
+        .filter_map(|k| kalzit_plugin_tool::public_key(k).ok())
+        .any(|key| verify_signature(&index, &sig, &key).is_ok());
+    if !known {
+        return Err("the published catalog is not signed with a key of this registry; find out why before publishing"
+            .into());
+    }
+    serde_json::from_slice(&index).map(Some).map_err(|e| format!("the published catalog: {e}"))
+}
+
+/// Refuses an index that goes back behind the published one: without one of its versions or
+/// revocations, with another package for a version, or with a sequence that is not higher.
+fn follows(new: &CatalogIndex, old: &CatalogIndex) -> Result<(), String> {
+    let mut problems = Problems::default();
+    if new.sequence <= old.sequence {
+        problems.add(format!("the sequence {} is not higher than the published {}", new.sequence, old.sequence));
+    }
+    for o in &old.plugins {
+        match new.plugins.iter().find(|n| n.id == o.id && n.version == o.version) {
+            None => problems.add(format!("{} {} is published and missing in the new index", o.id, o.version)),
+            Some(n) if n.sha256 != o.sha256 || n.key_id != o.key_id => {
+                problems.add(format!("{} {} is published with another package", o.id, o.version))
+            }
+            Some(_) => {}
+        }
+    }
+    for o in &old.revoked {
+        if !new.revoked.iter().any(|n| n.id == o.id && n.versions == o.versions) {
+            problems.add(format!("the published revocation of {} {} is missing in the new index", o.id, o.versions));
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(fail(problems)) }
+}
+
 /// The versions to download and check: neither revoked nor carried over from the published
 /// catalog.
 fn to_download(registry: &Registry, previous: &Previous) -> BTreeSet<(String, String)> {
@@ -402,6 +451,13 @@ fn build(o: &Options) -> Result<(), String> {
         extras.entry(sha.clone()).or_insert_with(|| extra.clone());
     }
     let (index, bytes) = index_bytes(&registry, now)?;
+    if let Some(old) = published(o.get("previous"), &registry.known_catalog_keys())? {
+        follows(&index, &old)?;
+    }
+    let commit = o.get("commit");
+    if commit.is_some_and(|c| c.len() != 40 || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("--commit is a full commit id".into());
+    }
     write(&out.join("catalog.json"), &bytes)?;
 
     let catalog_key = match &registry.catalog_key {
@@ -476,6 +532,7 @@ fn build(o: &Options) -> Result<(), String> {
     let store = json!({
         "format": 1,
         "generatedAt": now,
+        "commit": commit,
         "registry": REGISTRY_URL,
         "contributing": format!("{REGISTRY_URL}/blob/main/CONTRIBUTING.md"),
         "catalog": {
@@ -539,6 +596,97 @@ fn verify_catalog(o: &Options) -> Result<(), String> {
     let key_id = verify_signature(&index, &sig_bytes, &key)?;
     let parsed = catalog::parse_index(&index, &key, &Accepted::default(), o.now()?)
         .map_err(|e| format!("Kalzit would refuse the index: {e} ({})", e.code()))?;
+    // The former keys stand next to the current one (`keys/rotations.toml`).
+    let mut problems = Problems::default();
+    let keys_dir = Path::new(o.required("public-key-file")?).parent().unwrap_or(Path::new("."));
+    let mut keys = vec![key_text.trim().to_string()];
+    keys.extend(registry::rotations(&keys_dir.join("rotations.toml"), &mut problems).into_iter().map(|r| r.from));
+    if !problems.is_empty() {
+        return Err(fail(problems));
+    }
+    if let Some(old) = published(o.get("previous"), &keys)? {
+        follows(&parsed, &old)?;
+    }
     println!("catalog valid: sequence {}, {} entries, signed with key {key_id}", parsed.sequence, parsed.plugins.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kalzit_plugin_api::catalog::Revocation;
+
+    fn entry(id: &str, version: &str, sha256: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: id.into(),
+            version: version.into(),
+            kind: "panel".into(),
+            name: "Hello".into(),
+            key_id: "581c30a0d8384cfd".into(),
+            url: "https://example.dev/x.zip".into(),
+            sha256: sha256.into(),
+            size: 1,
+            description: None,
+            publisher: None,
+            network: vec![],
+            categories: vec![],
+        }
+    }
+
+    fn index(sequence: u64, versions: &[&str], revoked: &[&str]) -> CatalogIndex {
+        CatalogIndex {
+            format: catalog::CATALOG_FORMAT,
+            sequence,
+            published_at: sequence,
+            expires_at: sequence + VALIDITY_SECS,
+            plugins: versions.iter().map(|v| entry("io.github.example.hello", v, "aa")).collect(),
+            revoked: revoked
+                .iter()
+                .map(|v| Revocation {
+                    id: "io.github.example.hello".into(),
+                    versions: (*v).into(),
+                    reason: "Withdrawn.".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_new_index_keeps_what_is_published() {
+        let old = index(10, &["1.0.0", "1.1.0"], &["=1.0.0"]);
+        assert_eq!(follows(&index(11, &["1.0.0", "1.1.0", "1.2.0"], &["=1.0.0", "=1.1.0"]), &old), Ok(()));
+        for (new, why) in [
+            (index(10, &["1.0.0", "1.1.0"], &["=1.0.0"]), "not higher"),
+            (index(9, &["1.0.0", "1.1.0"], &["=1.0.0"]), "not higher"),
+            (index(11, &["1.1.0"], &["=1.0.0"]), "1.0.0 is published and missing"),
+            (index(11, &["1.0.0", "1.1.0"], &[]), "revocation of io.github.example.hello =1.0.0"),
+            (index(11, &["1.0.0", "1.1.0"], &["=1.1.0"]), "revocation of io.github.example.hello =1.0.0"),
+        ] {
+            let e = follows(&new, &old).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let mut other = index(11, &["1.0.0", "1.1.0"], &["=1.0.0"]);
+        other.plugins[0].sha256 = "bb".into();
+        assert!(follows(&other, &old).unwrap_err().contains("another package"));
+    }
+
+    #[test]
+    fn a_published_catalog_must_carry_a_known_signature() {
+        let dir = std::env::temp_dir().join(format!("kalzit-registry-published-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.to_str();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let public = BASE64.encode(key.verifying_key().as_bytes());
+        assert!(matches!(published(at, std::slice::from_ref(&public)), Ok(None)), "nothing published yet");
+
+        let bytes = serde_json::to_vec(&index(10, &["1.0.0"], &[])).unwrap();
+        std::fs::write(dir.join("catalog.json"), &bytes).unwrap();
+        assert!(published(at, std::slice::from_ref(&public)).is_err(), "no signature");
+        let signature = ed25519_dalek::Signer::sign(&key, &signing::catalog_message(&bytes));
+        let sig = json!({ "keyId": signing::key_id(&key.verifying_key()), "signature": BASE64.encode(signature.to_bytes()) });
+        std::fs::write(dir.join("catalog.json.sig"), sig.to_string()).unwrap();
+        assert_eq!(published(at, std::slice::from_ref(&public)).unwrap().unwrap().sequence, 10);
+        assert!(published(at, &[registry::KALZIT_PLUGIN_KEYS[0].to_string()]).is_err(), "another key");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -1,0 +1,41 @@
+name: Catalog expiry
+
+# Reminds the owner: fails, and so sends GitHub's mail about a failed run, when the published
+# catalog is valid for fewer than 10 days. Then a Publish run waits for its approval (Actions >
+# Publish), or one has to be started there. Reads only, uses no secret and checks nothing out.
+
+on:
+  schedule:
+    - cron: "41 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  expiry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Days left
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SITE_URL: https://kalzit-dev.github.io/kalzit-plugins
+        run: |
+          set -euo pipefail
+          status="$(curl -sS --globoff --proto '=https' --max-redirs 0 --max-time 60 --max-filesize 4194304 --retry 3 \
+            -o catalog.json -w '%{http_code}' "$SITE_URL/catalog.json")"
+          if [ "$status" = 404 ] && ! gh api "repos/$GITHUB_REPOSITORY/contents/keys/catalog.pub" --silent 2> /dev/null; then
+            echo "No catalog key yet, nothing to watch."
+            exit 0
+          fi
+          if [ "$status" != 200 ]; then
+            echo "::error title=The catalog is not published::it answers $status; approve or start Publish"
+            exit 1
+          fi
+          days="$(( ($(jq -e '.expiresAt | numbers' catalog.json) - $(date +%s)) / 86400 ))"
+          echo "The published catalog is valid for $days more days."
+          if [ "$days" -lt 10 ]; then
+            echo "::error title=The catalog expires in $days days::approve the waiting Publish run, or start one"
+            exit 1
+          fi

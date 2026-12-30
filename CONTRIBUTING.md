@@ -103,20 +103,18 @@ Compute the hash and size of the package file with `sha256sum` and `stat -c %s` 
 - The catalog built from the registry is one Kalzit takes. A preview of it is attached to the CI
   run as the artifact `catalog-preview` (unsigned).
 
-**Owner attention.** The Review workflow runs on every pull request from main's own workflow file
-(`pull_request_target`) and with main's own registry tool, built from main and reading the pull
-request's files as data only, so a pull request cannot hide its flags by changing `tools/` or
-`.github/`. It flags, in the run summary and as annotations:
+- Nothing but the registry's own files and directories stands at the top of the repository.
 
-- every change under `.github/`, `tools/`, `signer/`, `keys/`, `publishers/` or
-  `revocations.toml`, unconditionally;
-- changes of the name, author, source or homepage of a published plugin, new publishers, changed
-  author lists and key rotations, as main's tool finds them; when the pull request changes the
-  tool or the formats so that main's tool cannot read it, that is flagged too.
+**Owner attention.** The Review workflow runs on every pull request from main's own workflow file
+(`pull_request_target`). It checks nothing out and builds nothing: it reads the list of changed files
+through GitHub's API and lists, in the run summary, every file outside `plugins/<id>/` (a renamed one
+with both names) and the plugins the pull request touches. The `registry` check of CI flags changes of
+the name, author, source or homepage of a published plugin, new publishers, changed author lists and
+key rotations.
 
 The registry has a single maintainer, so code owner reviews are not required (nobody could
-approve the owner's own pull requests). The unconditional flags and the owner's review of every
-pull request before merging take their place; CODEOWNERS still requests that review.
+approve the owner's own pull requests). This list and the owner's review of every pull request before
+merging take their place; CODEOWNERS still requests that review.
 
 Packages are checked once. A version is downloaded and checked when it is new: not listed with
 the same address, hash, size, key, name and network targets in the catalog published last (whose
@@ -128,13 +126,17 @@ That stays safe, because Kalzit checks the SHA-256 and the signature of every pa
 from the catalog and refuses one that differs; such a version simply fails to install until it is
 revoked. A version that is changed in the registry is checked again.
 
+A new catalog never goes back behind the published one: the build refuses an index that lacks one of
+its versions or revocations or whose sequence is not higher. Only the current head of main is
+published.
+
 To check locally before you open the pull request (needs Rust):
 
 ```sh
 cargo build --release --manifest-path tools/registry/Cargo.toml
 tools/registry/target/release/kalzit-registry fetch-list   # without --previous: every version that is not revoked
-# download each listed package into packages/<sha256>, then:
-tools/registry/target/release/kalzit-registry check --packages packages
+# download each listed package into ../kalzit-packages/<sha256>, then:
+tools/registry/target/release/kalzit-registry check --packages ../kalzit-packages
 ```
 
 ## Updates, key changes and revocations
@@ -159,18 +161,25 @@ environment of this repository. Only the owner creates and handles it.
    secret means a rotation (below).
 3. Add the public key (32 bytes in base64, one line) as `keys/catalog.pub` in a pull request. The
    signing job refuses a secret that does not belong to this key.
-4. After the merge, approve the waiting run of the Publish workflow. The catalog is then at
+4. After the merge, read the summary of the waiting run of the Publish workflow (its `build` job lists
+   what changed since the last publication) and approve it. The catalog is then at
    `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`.
 
-The index is valid for 30 days. The workflow runs on the 1st and the 15th of each month, and each
-run waits for the owner's approval; without one for 30 days, Kalzit offers nothing from the
-catalog until the next one.
+The index is valid for 30 days. The workflow runs every Monday and after each merge, and each run
+waits for the owner's approval; a newer run replaces one that still waits. The Catalog expiry workflow
+fails, and so sends a mail, when fewer than 10 days remain. Without an approval for 30 days, Kalzit
+offers nothing from the catalog until the next one. GitHub turns scheduled workflows off after 60 days
+without activity in the repository and sends a mail before; turn them on again under Actions.
 
 To read the catalog in Kalzit 0.9.0: **Administration** > **Server** > **Plugins** > **Signature and
 trust**, **Add key** with this public key (compare the key id), then **Allow for the catalog…**. On
 the **Catalog** tab enter the address above and turn on **Use the catalog**. Kalzit's own plugins
 (`dev.kalzit.*`) are signed with Kalzit's built-in plugin key; a community plugin installs once
 its publisher key from `publishers/` is trusted the same way, without allowing it for the catalog.
+
+The catalog key signs the list only; no plugin is ever signed with it. Later versions of Kalzit have the
+public key built in and need no key step. They never count it for plugins, also where it was added by
+hand for 0.9.0; the entry can then be removed.
 
 Once `keys/catalog.pub` exists, CI refuses a pull request that changes or removes it, with one
 exception, a rotation (after a suspected leak, or on schedule):
@@ -193,6 +202,10 @@ exception, a rotation (after a suspected leak, or on schedule):
    key is still accepted for the published catalog (as the record of checked packages) only for an
    index published before the end of the rotation's `date`; after that, an index signed with it
    counts as no record, and every version is checked again.
-3. Every Kalzit that reads the catalog has pinned the old key for its address: administrators add
-   and allow the new key, then confirm the key change when Kalzit refreshes the catalog. After a
-   leak, also take back the old key there.
+3. In Kalzit, change `COMPILED_CATALOG_KEYS` (`server/src/plugins/catalog.rs`). On a planned rotation
+   the old key stays next to the new one until servers have updated. After a leak only the new key
+   stays, and the old one moves to `RETIRED_CATALOG_KEYS` at once, so it counts for nothing any more.
+4. Every Kalzit that reads the catalog has pinned the old key for its address: administrators confirm
+   the key change when Kalzit refreshes the catalog. On 0.9.0 they first add and allow the new key
+   and, after a leak, remove the old one. Later versions know the new key with their update; after a
+   leak, administrators turn the catalog off until they have updated.
