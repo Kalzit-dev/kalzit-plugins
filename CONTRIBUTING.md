@@ -112,6 +112,10 @@ with both names) and the plugins the pull request touches. The `registry` check 
 the name, author, source or homepage of a published plugin, new publishers, changed author lists and
 key rotations.
 
+Without write access to this repository you can change files in `plugins/` and `publishers/` only; the
+check fails otherwise. For anything else open an issue. A change the owner wants goes into a branch of
+this repository first.
+
 The registry has a single maintainer, so code owner reviews are not required (nobody could
 approve the owner's own pull requests). This list and the owner's review of every pull request before
 merging take their place; CODEOWNERS still requests that review.
@@ -162,13 +166,14 @@ environment of this repository. Only the owner creates and handles it.
 3. Add the public key (32 bytes in base64, one line) as `keys/catalog.pub` in a pull request. The
    signing job refuses a secret that does not belong to this key.
 4. After the merge, read the summary of the waiting run of the Publish workflow (its `build` job lists
-   what changed since the last publication) and approve it. The catalog is then at
+   the new versions and what else changed since the last publication) and approve it. The catalog is then at
    `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`.
 5. The Kalzit website shows a catalog only when it is signed with the key pinned there
    (`src/config/store-pin.ts` in its repository). Pin it now, and again after a rotation.
 
-The index is valid for 30 days. The workflow runs every Monday and after each merge, and each run
-waits for the owner's approval; a newer run replaces one that still waits. The Catalog expiry workflow
+The index is valid for 30 days. The workflow runs every Monday and after each merge, and waits for the
+owner's approval; a newer run replaces one that still waits. A Monday run ends by itself when nothing
+was merged since the last publication and the catalog is valid for more than 14 days. The Catalog expiry workflow
 fails, and so sends a mail, when fewer than 10 days remain. Without an approval for 30 days, Kalzit
 offers nothing from the catalog until the next one. GitHub turns scheduled workflows off after 60 days
 without activity in the repository and sends a mail before; turn them on again under Actions.
@@ -179,7 +184,7 @@ the **Catalog** tab enter the address above and turn on **Use the catalog**. Kal
 (`dev.kalzit.*`) are signed with Kalzit's built-in plugin key; a community plugin installs once
 its publisher key from `publishers/` is trusted the same way, without allowing it for the catalog.
 
-The catalog key signs the list only; no plugin is ever signed with it. Later versions of Kalzit have the
+The catalog key signs the list and the store data of the website only; no plugin is ever signed with it. Later versions of Kalzit have the
 public key built in and need no key step. They never count it for plugins, also where it was added by
 hand for 0.9.0; the entry can then be removed.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Loads the catalog as published last (catalog.json, catalog.json.sig, store.json) into a new
-# directory:
+# Loads the catalog as published last (catalog.json and store.json, each with its .sig) into a
+# new directory:
 #
 #   published.sh DIR
 #
@@ -14,7 +14,7 @@ dir=${1:?usage: published.sh DIR}
 mkdir -p "$dir"
 answer="$(mktemp)"
 
-for f in catalog.json catalog.json.sig store.json; do
+for f in catalog.json catalog.json.sig store.json store.json.sig; do
   status="$(curl -sS --globoff --proto '=https' --max-redirs 0 --max-time 60 --max-filesize 4194304 \
     --retry 3 -o "$answer" -w '%{http_code}' "$site/$f")"
   case "$status" in

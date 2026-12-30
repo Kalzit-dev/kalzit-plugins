@@ -2,15 +2,17 @@ name: Publish
 
 # Builds the catalog index from main, signs it with the catalog key and publishes it on GitHub
 # Pages at https://kalzit-dev.github.io/kalzit-plugins/catalog.json, with catalog.json.sig next to
-# it (the address Kalzit reads, setting plugins.catalog_url), the store data for the website
-# (store.json), the screenshots and the publisher keys.
+# it (the address Kalzit reads, setting plugins.catalog_url), the signed store data for the website
+# (store.json, store.json.sig), the screenshots and the publisher keys.
 #
 # Runs on main only: after a merge, and every Monday so the index never expires (Kalzit takes an
 # index for at most 31 days; this one is valid for 30, so three missed weeks in a row leave it
-# valid; expiry.yml reminds the owner when fewer than 10 days remain). Every run waits for the
-# owner's approval in the `catalog-signing` environment. The summary of the `build` job lists what
-# changed outside the plugins' own directories since the last publication: read it before
-# approving. A newer run replaces one that still waits.
+# valid; expiry.yml reminds the owner when fewer than 10 days remain). A Monday run ends after
+# `build` when main is what was published last and that catalog is valid for more than 14 days
+# (due.sh). Every other run waits for the owner's approval in the `catalog-signing` environment. The
+# summary of the `build` job lists the new versions and what changed outside the plugins' own
+# directories since the last publication: read it before approving. A newer run replaces one that
+# still waits.
 #
 # Packages are checked once: versions the published catalog lists unchanged keep their recorded
 # SHA-256 and size and are not downloaded again, and revoked versions are never downloaded, so a
@@ -28,10 +30,10 @@ name: Publish
 # - the catalog key lives only in the `catalog-signing` environment (required reviewer: the
 #   owner, branch main only). The job that uses it downloads the index the key-free build job
 #   made, checks its hash, builds only the small signer crate (signer/, ed25519-dalek and three
-#   small crates) and signs the index's exact bytes. Nothing else runs next to the key.
-# - `verify` checks the signed index with Kalzit's own catalog parser in a job without any write
-#   permission; only then does `deploy`, which holds the Pages permissions and runs no tool of
-#   ours, publish exactly the checked files.
+#   small crates) and signs the exact bytes of index and store data. Nothing else runs next to the key.
+# - `verify` checks the signed index with Kalzit's own catalog parser, and the store data against it,
+#   in a job without any write permission; only then does `deploy`, which holds the Pages
+#   permissions and runs no tool of ours, publish exactly the checked files.
 
 on:
   push:
@@ -62,6 +64,7 @@ jobs:
     outputs:
       sums: ${{ steps.sums.outputs.sums }}
       tool: ${{ steps.sums.outputs.tool }}
+      needed: ${{ steps.due.outputs.needed }}
     steps:
       - name: The current head of main only
         env:
@@ -100,9 +103,6 @@ jobs:
           cp "$CARGO_TARGET_DIR/release/kalzit-registry" "$GITHUB_WORKSPACE/tool/"
       - name: Published catalog
         run: registry/.github/scripts/published.sh "$RUNNER_TEMP/previous"
-      # What the owner reads before approving the signature.
-      - name: Changes since the last publication
-        run: registry/.github/scripts/changes.sh registry "$RUNNER_TEMP/previous" tool/kalzit-registry
       - name: Download the packages
         run: |
           set -euo pipefail
@@ -119,6 +119,14 @@ jobs:
           set -euo pipefail
           tool/kalzit-registry build --root registry --packages "$RUNNER_TEMP/packages" \
             --previous "$RUNNER_TEMP/previous" --out site --site-url "$SITE_URL" --commit "$GITHUB_SHA"
+      # What the owner reads before approving the signature.
+      - name: Changes since the last publication
+        run: registry/.github/scripts/changes.sh registry "$RUNNER_TEMP/previous" tool/kalzit-registry site/catalog.json
+      - name: Whether there is something to sign
+        id: due
+        run: |
+          set -euo pipefail
+          registry/.github/scripts/due.sh "$RUNNER_TEMP/previous" | tee -a "$GITHUB_OUTPUT"
       - name: Hashes
         id: sums
         run: |
@@ -140,14 +148,15 @@ jobs:
           path: tool/
           if-no-files-found: error
 
-  # Signs the index with KALZIT_CATALOG_SIGNING_KEY from the `catalog-signing` environment.
+  # Signs index and store data with KALZIT_CATALOG_SIGNING_KEY from the `catalog-signing` environment.
   sign:
     needs: build
+    if: needs.build.outputs.needed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: catalog-signing
     outputs:
-      signature: ${{ steps.sign.outputs.signature }}
+      signatures: ${{ steps.sign.outputs.signatures }}
     steps:
       - name: The current head of main only
         env:
@@ -203,9 +212,12 @@ jobs:
             exit 1
           fi
           mkdir signature
-          "$RUNNER_TEMP/target/release/kalzit-catalog-signer" site/catalog.json registry/keys/catalog.pub \
-            signature/catalog.json.sig
-          echo "signature=$(sha256sum signature/catalog.json.sig | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          "$RUNNER_TEMP/target/release/kalzit-catalog-signer" site registry/keys/catalog.pub signature
+          {
+            echo "signatures<<SUMS"
+            (cd signature && sha256sum ./catalog.json.sig ./store.json.sig)
+            echo "SUMS"
+          } >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: catalog-signature
@@ -239,21 +251,20 @@ jobs:
         with:
           name: registry-tool
           path: tool
-      - name: Check the downloads and the signature
+      - name: Check the downloads and the signatures
         env:
           SUMS: ${{ needs.build.outputs.sums }}
           TOOL: ${{ needs.build.outputs.tool }}
-          SIGNATURE: ${{ needs.sign.outputs.signature }}
+          SIGNATURES: ${{ needs.sign.outputs.signatures }}
         run: |
           set -euo pipefail
           printf '%s  %s\n' "$TOOL" tool/kalzit-registry | sha256sum -c -
-          printf '%s  %s\n' "$SIGNATURE" site/catalog.json.sig | sha256sum -c -
+          (cd site && printf '%s\n' "$SIGNATURES" | sha256sum -c -)
           (cd site && printf '%s\n' "$SUMS" | sha256sum -c -)
-          test "$(find site -type f | wc -l)" -eq "$(( $(printf '%s\n' "$SUMS" | grep -c .) + 1 ))"
+          test "$(find site -type f | wc -l)" -eq "$(( $(printf '%s\n' "$SUMS" | grep -c .) + 2 ))"
           chmod +x tool/kalzit-registry
-          tool/kalzit-registry verify-catalog --index site/catalog.json \
-            --signature site/catalog.json.sig --public-key-file registry/keys/catalog.pub \
-            --previous "$RUNNER_TEMP/previous"
+          tool/kalzit-registry verify-catalog --site site \
+            --public-key-file registry/keys/catalog.pub --previous "$RUNNER_TEMP/previous"
       - name: Hashes
         id: sums
         run: |

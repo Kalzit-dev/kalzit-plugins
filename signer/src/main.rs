@@ -1,16 +1,19 @@
 //! `kalzit-catalog-signer`, the only program that sees the catalog key.
 //!
 //! ```text
-//! kalzit-catalog-signer <catalog.json> <keys/catalog.pub> <catalog.json.sig>
+//! kalzit-catalog-signer <site directory> <keys/catalog.pub> <signature directory>
 //! ```
 //!
-//! Signs the index's exact bytes in Kalzit's catalog context (Kalzit-dev/Kalzit
-//! plugin-api/src/signing.rs, `CATALOG_CONTEXT`) with the key in the environment variable
-//! `KALZIT_CATALOG_SIGNING_KEY` (32 bytes in base64, as `kalzit-sign keygen` writes them), and
-//! writes the signature file Kalzit reads next to the index: `{ "keyId", "signature" }`. The key
-//! must belong to the public key committed in the registry, so a wrong secret fails here; the
-//! signature is checked before it is written. The key is never printed.
+//! Signs the exact bytes of the site's `catalog.json` in Kalzit's catalog context
+//! (Kalzit-dev/Kalzit plugin-api/src/signing.rs, `CATALOG_CONTEXT`), and those of `store.json`,
+//! which the Kalzit website shows, in a context of its own, so neither signature counts for the
+//! other file. It uses the key in the environment variable `KALZIT_CATALOG_SIGNING_KEY` (32 bytes
+//! in base64, as `kalzit-sign keygen` writes them), and writes `catalog.json.sig` and
+//! `store.json.sig`: `{ "keyId", "signature" }`. The key must belong to the public key committed in
+//! the registry, so a wrong secret fails here; the signature is checked before it is written. The
+//! key is never printed.
 
+use std::path::Path;
 use std::process::ExitCode;
 
 use base64::Engine as _;
@@ -21,6 +24,9 @@ use zeroize::Zeroizing;
 
 /// The context line of a catalog index signature; must equal Kalzit's `CATALOG_CONTEXT`.
 const CATALOG_CONTEXT: &[u8] = b"kalzit-plugin-catalog-v1\n";
+
+/// The context line of the store data's signature; the registry tool and the website know it too.
+const STORE_CONTEXT: &[u8] = b"kalzit-plugin-store-v1\n";
 
 const KEY_ENV: &str = "KALZIT_CATALOG_SIGNING_KEY";
 
@@ -44,10 +50,9 @@ fn key_id(key: &VerifyingKey) -> String {
 }
 
 fn run(args: &[String]) -> Result<String, String> {
-    let [index_path, public_path, out_path] = args else {
-        return Err("usage: kalzit-catalog-signer <catalog.json> <keys/catalog.pub> <catalog.json.sig>".into());
+    let [site, public_path, out] = args else {
+        return Err("usage: kalzit-catalog-signer <site directory> <keys/catalog.pub> <signature directory>".into());
     };
-    let index = std::fs::read(index_path).map_err(|e| format!("{index_path}: {e}"))?;
     let public_text = std::fs::read_to_string(public_path).map_err(|e| format!("{public_path}: {e}"))?;
     let public_bytes: [u8; 32] = BASE64
         .decode(public_text.trim())
@@ -69,12 +74,26 @@ fn run(args: &[String]) -> Result<String, String> {
         ));
     }
 
-    let mut message = CATALOG_CONTEXT.to_vec();
-    message.extend_from_slice(&index);
+    // Both files are read and signed before anything is written.
+    let mut signed = Vec::new();
+    for (name, context) in [("catalog.json", CATALOG_CONTEXT), ("store.json", STORE_CONTEXT)] {
+        let path = Path::new(site).join(name);
+        let content = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        signed.push((name, signature_file(&key, context, &content)?));
+    }
+    for (name, file) in signed {
+        let path = Path::new(out).join(format!("{name}.sig"));
+        std::fs::write(&path, file).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(format!("signed catalog.json and store.json with key {}", key_id(&expected)))
+}
+
+/// The signature file over `content` in `context`, checked before it is returned.
+fn signature_file(key: &SigningKey, context: &[u8], content: &[u8]) -> Result<String, String> {
+    let message = [context, content].concat();
     let signature = key.sign(&message);
-    expected.verify_strict(&message, &signature).map_err(|e| format!("the new signature does not verify: {e}"))?;
-    let id = key_id(&expected);
-    let file = format!("{{\"keyId\":\"{id}\",\"signature\":\"{}\"}}\n", BASE64.encode(signature.to_bytes()));
-    std::fs::write(out_path, file).map_err(|e| format!("{out_path}: {e}"))?;
-    Ok(format!("signed {index_path} with key {id}"))
+    let public = key.verifying_key();
+    public.verify_strict(&message, &signature).map_err(|e| format!("the new signature does not verify: {e}"))?;
+    let (id, text) = (key_id(&public), BASE64.encode(signature.to_bytes()));
+    Ok(format!("{{\"keyId\":\"{id}\",\"signature\":\"{text}\"}}\n"))
 }

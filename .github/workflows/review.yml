@@ -10,7 +10,12 @@ name: Review
 # - Changes inside published plugins (names, authors, sources, homepages) are flagged by the
 #   `registry` check of CI.
 #
-# Meant as a required check: it passes once the list was read. There is a single maintainer, so code
+# - It fails when someone without write access changes anything outside plugins/ and publishers/, or
+#   when the list of such a pull request is incomplete. A change of theirs that is wanted there
+#   goes into a branch of this repository first (CONTRIBUTING.md). Branches of this repository are
+#   written by people with write access; for a fork, its author's access is asked for.
+#
+# Meant as a required check. There is a single maintainer, so code
 # owner reviews are not required (nobody could approve the owner's own pull requests); this list
 # and the owner's review of every pull request take their place (CONTRIBUTING.md).
 
@@ -37,6 +42,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ github.event.pull_request.number }}
           TOTAL: ${{ github.event.pull_request.changed_files }}
+          FROM: ${{ github.event.pull_request.head.repo.full_name }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           set -euo pipefail
           gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$NUMBER/files?per_page=100" --jq '.[]' > files.json
@@ -65,5 +72,16 @@ jobs:
             {
               printf '### Plugins touched\n\n'
               sed 's/.*/- `&`/' plugins.txt
+              echo
             } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$FROM" = "$GITHUB_REPOSITORY" ]; then exit 0; fi
+          access="$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$AUTHOR/permission" --jq .permission)"
+          case "$access" in admin | write) exit 0 ;; esac
+          jq -rs '[.[] | .filename, (.previous_filename // empty)] | unique | .[]
+            | select(test("\\A(plugins|publishers)/.") | not) | "x"' files.json > closed.txt
+          if [ -s closed.txt ] || [ "$listed" -ne "$TOTAL" ]; then
+            echo "::error title=Not open to contributions::only files in plugins/ and publishers/ can be changed from a fork (CONTRIBUTING.md)"
+            exit 1
           fi

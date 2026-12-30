@@ -4,13 +4,13 @@
 //! kalzit-registry fetch-list [--root .] [--previous <dir>]
 //! kalzit-registry check [--root .] [--base <dir>] [--previous <dir>] [--packages <dir>]
 //! kalzit-registry build [--root .] --packages <dir> --out <dir> --site-url <https url> [--previous <dir>] [--commit <sha>] [--now <unix secs>]
-//! kalzit-registry verify-catalog --index <file> --signature <file> --public-key-file <file> [--previous <dir>] [--now <unix secs>]
+//! kalzit-registry verify-catalog --site <dir> --public-key-file <file> [--previous <dir>] [--now <unix secs>]
 //! ```
 //!
 //! Packages are checked once: a version is downloaded and checked when it is neither revoked nor
 //! listed unchanged in the last published catalog. `--previous` is a directory with that catalog
-//! as published (`catalog.json`, `catalog.json.sig`, `store.json`; missing files mean nothing was
-//! published yet); it counts only when its signature verifies with the catalog key. Versions it
+//! as published (`catalog.json` and `store.json`, each with its `.sig`; missing files mean nothing
+//! was published yet); it counts only when its signature verifies with the catalog key. Versions it
 //! lists keep their recorded SHA-256 and size without a new download, so a release asset that
 //! later disappears does not stop publishing (CONTRIBUTING.md, "What CI checks").
 //!
@@ -18,7 +18,8 @@
 //! registry files, the rules against `--base` (a checkout of main), and the downloaded packages
 //! (`<packages>/<sha256>`). `build` checks everything and writes the catalog index, the store
 //! data (with `--commit`, the commit it was built from), the screenshots and the publisher keys into
-//! `--out`. `verify-catalog` checks a signed index the way Kalzit does before the site is published.
+//! `--out`. `verify-catalog` checks a signed site before it is published: the index the way Kalzit
+//! does, and the store data the way the website does.
 //!
 //! Both refuse to go back behind the published catalog (`follows`): a new index keeps every version
 //! and every revocation the published one lists, and its sequence is higher.
@@ -44,6 +45,9 @@ use crate::registry::{CATEGORIES, Problems, Registry, VersionEntry, revocations_
 /// How long a published index stays valid. Kalzit takes at most 31 days; the publish workflow
 /// runs every week, so three missed runs in a row leave the catalog valid.
 const VALIDITY_SECS: u64 = 30 * 24 * 3600;
+
+/// The context line of the store data's signature; the signer and the website know it too.
+const STORE_CONTEXT: &[u8] = b"kalzit-plugin-store-v1\n";
 
 const REGISTRY_URL: &str = "https://github.com/Kalzit-dev/kalzit-plugins";
 
@@ -132,7 +136,7 @@ fn run(args: &[String]) -> Result<(), String> {
             build(&o)
         }
         "verify-catalog" => {
-            let o = Options::parse(rest, &["index", "signature", "public-key-file", "previous", "now"])?;
+            let o = Options::parse(rest, &["site", "public-key-file", "previous", "now"])?;
             verify_catalog(&o)
         }
         other => Err(format!("unknown command {other}; {usage}")),
@@ -262,13 +266,7 @@ impl Previous {
         );
         let entries = parsed.plugins.into_iter().map(|e| ((e.id.clone(), e.version.clone()), e)).collect();
         let mut extras = BTreeMap::new();
-        // The store data counts only when it belongs to exactly this index.
-        let index_sha = hex::encode(Sha256::digest(&index));
-        if let Ok(store) = std::fs::read(dir.join("store.json"))
-            .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
-            && store["catalog"]["sha256"].as_str() == Some(index_sha.as_str())
-        {
+        if let Ok(store) = signed_store(dir, &index, &key) {
             for v in store["plugins"].as_array().into_iter().flatten().flat_map(|p| p["versions"].as_array()).flatten()
             {
                 if let Some(sha) = v["sha256"].as_str() {
@@ -311,15 +309,13 @@ fn published(dir: Option<&str>, keys: &[String]) -> Result<Option<CatalogIndex>,
     }
     let index = std::fs::read(&path).map_err(|e| format!("the published catalog: {e}"))?;
     let sig = std::fs::read(dir.join("catalog.json.sig")).map_err(|e| format!("the published signature: {e}"))?;
-    let known = keys
+    let key = keys
         .iter()
         .filter_map(|k| kalzit_plugin_tool::public_key(k).ok())
-        .any(|key| verify_signature(&index, &sig, &key).is_ok());
-    if !known {
-        return Err(
-            "the published catalog is not signed with a key of this registry; find out why before publishing".into()
-        );
-    }
+        .find(|key| verify_signature(&index, &sig, key).is_ok())
+        .ok_or("the published catalog is not signed with a key of this registry; find out why before publishing")?;
+    // It names the commit published last, which the workflow compares main with.
+    signed_store(dir, &index, &key).map_err(|e| format!("the published store data: {e}"))?;
     serde_json::from_slice(&index).map(Some).map_err(|e| format!("the published catalog: {e}"))
 }
 
@@ -569,8 +565,28 @@ fn landing(site: &str) -> String {
     )
 }
 
-/// Checks a detached catalog signature (`{ "keyId", "signature" }`) over `index` with `key`.
+/// `store.json` of a published or built site, once `store.json.sig` verified with `key` and it
+/// belongs to exactly this index.
+fn signed_store(dir: &Path, index: &[u8], key: &VerifyingKey) -> Result<Value, String> {
+    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    let bytes = read("store.json")?;
+    let message = [STORE_CONTEXT, &bytes].concat();
+    detached(&read("store.json.sig")?, key, |signature| key.verify_strict(&message, signature).is_ok())?;
+    let store: Value = serde_json::from_slice(&bytes).map_err(|e| format!("store.json: {e}"))?;
+    if store["catalog"]["sha256"].as_str() != Some(hex::encode(Sha256::digest(index)).as_str()) {
+        return Err("store.json belongs to another catalog".into());
+    }
+    Ok(store)
+}
+
+/// Checks a detached catalog signature over `index` with `key`.
 fn verify_signature(index: &[u8], sig_bytes: &[u8], key: &VerifyingKey) -> Result<String, String> {
+    detached(sig_bytes, key, |signature| signing::verify_catalog(key, index, signature))
+}
+
+/// Reads a signature file (`{ "keyId", "signature" }`) made with `key` and answers its key id once
+/// `verifies` takes the signature.
+fn detached(sig_bytes: &[u8], key: &VerifyingKey, verifies: impl Fn(&Signature) -> bool) -> Result<String, String> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Detached {
@@ -583,20 +599,22 @@ fn verify_signature(index: &[u8], sig_bytes: &[u8], key: &VerifyingKey) -> Resul
     }
     let raw = BASE64.decode(sig.signature.trim()).map_err(|_| "the signature is not base64")?;
     let signature = Signature::from_slice(&raw).map_err(|_| "the signature is not 64 bytes")?;
-    if !signing::verify_catalog(key, index, &signature) {
-        return Err("the catalog signature does not verify".into());
+    if !verifies(&signature) {
+        return Err("the signature does not verify".into());
     }
     Ok(sig.key_id)
 }
 
 fn verify_catalog(o: &Options) -> Result<(), String> {
-    let index = std::fs::read(o.required("index")?).map_err(|e| e.to_string())?;
-    let sig_bytes = std::fs::read(o.required("signature")?).map_err(|e| e.to_string())?;
+    let site = Path::new(o.required("site")?);
+    let index = std::fs::read(site.join("catalog.json")).map_err(|e| format!("catalog.json: {e}"))?;
+    let sig_bytes = std::fs::read(site.join("catalog.json.sig")).map_err(|e| format!("catalog.json.sig: {e}"))?;
     let key_text = std::fs::read_to_string(o.required("public-key-file")?).map_err(|e| e.to_string())?;
     let key = kalzit_plugin_tool::public_key(key_text.trim())?;
     let key_id = verify_signature(&index, &sig_bytes, &key)?;
     let parsed = catalog::parse_index(&index, &key, &Accepted::default(), o.now()?)
         .map_err(|e| format!("Kalzit would refuse the index: {e} ({})", e.code()))?;
+    signed_store(site, &index, &key)?;
     // The former keys stand next to the current one (`keys/rotations.toml`).
     let mut problems = Problems::default();
     let keys_dir = Path::new(o.required("public-key-file")?).parent().unwrap_or(Path::new("."));
@@ -683,10 +701,25 @@ mod tests {
         let bytes = serde_json::to_vec(&index(10, &["1.0.0"], &[])).unwrap();
         std::fs::write(dir.join("catalog.json"), &bytes).unwrap();
         assert!(published(at, std::slice::from_ref(&public)).is_err(), "no signature");
-        let signature = ed25519_dalek::Signer::sign(&key, &signing::catalog_message(&bytes));
-        let sig =
-            json!({ "keyId": signing::key_id(&key.verifying_key()), "signature": BASE64.encode(signature.to_bytes()) });
-        std::fs::write(dir.join("catalog.json.sig"), sig.to_string()).unwrap();
+        let sign = |name: &str, message: &[u8]| {
+            let signature = ed25519_dalek::Signer::sign(&key, message);
+            let id = signing::key_id(&key.verifying_key());
+            let sig = json!({ "keyId": id, "signature": BASE64.encode(signature.to_bytes()) });
+            std::fs::write(dir.join(name), sig.to_string()).unwrap();
+        };
+        sign("catalog.json.sig", &signing::catalog_message(&bytes));
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("store.json"), "no store data");
+        let store = |sha: &str| json!({ "catalog": { "sha256": sha } }).to_string();
+        let other = store("aa");
+        std::fs::write(dir.join("store.json"), &other).unwrap();
+        sign("store.json.sig", &[STORE_CONTEXT, other.as_bytes()].concat());
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("another catalog"));
+        let own = store(&hex::encode(Sha256::digest(&bytes)));
+        std::fs::write(dir.join("store.json"), &own).unwrap();
+        // A signature in the catalog's context does not count for the store data.
+        sign("store.json.sig", &signing::catalog_message(own.as_bytes()));
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("does not verify"));
+        sign("store.json.sig", &[STORE_CONTEXT, own.as_bytes()].concat());
         assert_eq!(published(at, std::slice::from_ref(&public)).unwrap().unwrap().sequence, 10);
         assert!(published(at, &[registry::KALZIT_PLUGIN_KEYS[0].to_string()]).is_err(), "another key");
         std::fs::remove_dir_all(&dir).unwrap();

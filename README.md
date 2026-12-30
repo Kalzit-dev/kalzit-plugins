@@ -35,11 +35,12 @@ source of the signed plugin catalog that Kalzit reads.
 
 ## What is published
 
-On GitHub Pages, from main after each merge and every week (an index is valid for 30 days):
+On GitHub Pages, from main after each merge and again before it expires (an index is valid for 30 days):
 
 - `catalog.json` and `catalog.json.sig`: the index in Kalzit's catalog format 1, signed in
   Kalzit's catalog context;
-- `store.json`: the store data the Kalzit website builds its plugin pages from;
+- `store.json` and `store.json.sig`: the store data the Kalzit website builds its plugin pages from,
+  signed with the same key in a context of its own;
 - `screenshots/<id>/...` and `publishers/<name>.pub`.
 
 License: AGPL-3.0-only.
