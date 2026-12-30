@@ -506,7 +506,7 @@ fn landing(site: &str) -> String {
         "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" \
          content=\"width=device-width, initial-scale=1\"><title>Kalzit plugin catalog</title></head>\n<body>\n\
          <h1>Kalzit plugin catalog</h1>\n<p>The signed plugin catalog for Kalzit. Enter this address as the \
-         catalog address in Kalzit (Administration, Plugins, Catalog):</p>\n<p><code>{site}/catalog.json</code></p>\n\
+         catalog address in Kalzit (Administration &gt; Server &gt; Plugins &gt; Catalog):</p>\n<p><code>{site}/catalog.json</code></p>\n\
          <p>Submissions, review and revocations: <a href=\"{REGISTRY_URL}\">{REGISTRY_URL}</a>.</p>\n</body>\n</html>\n"
     )
 }

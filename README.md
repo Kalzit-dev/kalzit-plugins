@@ -4,8 +4,8 @@ The registry of community plugins for [Kalzit](https://github.com/Kalzit-dev/Kal
 source of the signed plugin catalog that Kalzit reads.
 
 **Catalog address for Kalzit:** `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`
-(Administration, Plugins, Catalog). The signature is next to it at the same address with `.sig`
-appended.
+(Administration > Server > Plugins > Catalog). The signature is next to it at the same address with
+`.sig` appended. It answers once the first catalog is signed (CONTRIBUTING.md, "Catalog key").
 
 - Submitting a plugin: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Plugins stay in their authors' repositories; `plugins/<id>/plugin.toml` points at their releases.
