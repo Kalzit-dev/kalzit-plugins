@@ -1,7 +1,7 @@
 # Submitting a plugin
 
 This repository is the registry of community plugins for
-[Kalzit](https://github.com/MouseWerk/Kalzit). Every plugin in it is listed in the signed catalog
+[Kalzit](https://github.com/Kalzit-dev/Kalzit). Every plugin in it is listed in the signed catalog
 that Kalzit reads and in the plugin store on the Kalzit website. A plugin stays in your own
 repository: the registry only points at its releases.
 
@@ -17,11 +17,13 @@ How a plugin gets in:
 
 ## Before you start
 
-- Read [docs/plugins/authoring.md](https://github.com/MouseWerk/Kalzit/blob/main/docs/plugins/authoring.md)
+- Read [docs/plugins/authoring.md](https://github.com/Kalzit-dev/Kalzit/blob/main/docs/plugins/authoring.md)
   in the Kalzit repository: how to write a data source or panel plugin and how to package it with
   `kalzit-plugin`.
 - Pick an id in reverse domain notation of a domain or account you control, such as
   `io.github.yourname.redis`. Ids under `io.kalzit.` and `dev.kalzit.` belong to Kalzit.
+- Install the packaging tool of the Kalzit version you build for (needs Rust):
+  `cargo install --locked --git https://github.com/Kalzit-dev/Kalzit --tag v0.9.0 kalzit-plugin-tool`.
 - Create your publisher key once and keep the private half secret:
   `kalzit-plugin keygen --out publisher.key` (it prints the public key). Sign every package with
   it: `kalzit-plugin package ... --key-file publisher.key`, and check the result with `kalzit-plugin verify --package <zip> --public-key <your public key>`. Store the private key like any release
@@ -48,7 +50,8 @@ authors = ["Your Name"]
 id = "io.github.yourname.redis"      # equals the directory name and the package's id
 name = "Redis"                       # equals the package's name, at most 64 characters
 kind = "datasource"                  # datasource or panel, as in the package
-category = "databases"               # databases, metrics-and-logs, files-and-apis, visualization, utilities
+category = "databases"               # databases, metrics-and-logs, cloud-and-saas, files-and-apis, visualization,
+                                     # charts, maps, tables-and-text, utilities
 publisher = "yourname"               # publishers/yourname.pub
 author = "Your Name"                 # shown as the publisher; one of the authors in publishers/yourname.toml
 source = "https://github.com/yourname/kalzit-redis"   # the repository the release assets belong to
@@ -94,25 +97,28 @@ Compute the hash and size of the package file with `sha256sum` and `stat -c %s` 
 - Against main: published versions never change and new versions are higher than all published
   ones; a published key, publisher, kind or revocation never changes, and a published plugin is
   not removed. A rotation entry in `keys/rotations.toml` comes only with the key change it
-  records. Every `url` has no query, fragment, `.` or `..` segment (also percent-encoded), and an
+  records. (Only while the registry has no catalog key yet, and so has published nothing, a
+  listed version may still be corrected; that is flagged for the owner.) Every `url` has no query, fragment, `.` or `..` segment (also percent-encoded), and an
   author name belongs to one publisher only.
 - The catalog built from the registry is one Kalzit takes. A preview of it is attached to the CI
   run as the artifact `catalog-preview` (unsigned).
 
-**Owner attention.** The Review workflow runs on every pull request from main's own workflow file
-(`pull_request_target`) and with main's own registry tool, built from main and reading the pull
-request's files as data only, so a pull request cannot hide its flags by changing `tools/` or
-`.github/`. It flags, in the run summary and as annotations:
+- Nothing but the registry's own files and directories stands at the top of the repository.
 
-- every change under `.github/`, `tools/`, `signer/`, `keys/`, `publishers/` or
-  `revocations.toml`, unconditionally;
-- changes of the name, author, source or homepage of a published plugin, new publishers, changed
-  author lists and key rotations, as main's tool finds them; when the pull request changes the
-  tool or the formats so that main's tool cannot read it, that is flagged too.
+**Owner attention.** The Review workflow runs on every pull request from main's own workflow file
+(`pull_request_target`). It checks nothing out and builds nothing: it reads the list of changed files
+through GitHub's API and lists, in the run summary, every file outside `plugins/<id>/` (a renamed one
+with both names) and the plugins the pull request touches. The `registry` check of CI flags changes of
+the name, author, source or homepage of a published plugin, new publishers, changed author lists and
+key rotations.
+
+Without write access to this repository you can change files in `plugins/` and `publishers/` only; the
+check fails otherwise. For anything else open an issue. A change the owner wants goes into a branch of
+this repository first.
 
 The registry has a single maintainer, so code owner reviews are not required (nobody could
-approve the owner's own pull requests). The unconditional flags and the owner's review of every
-pull request before merging take their place; CODEOWNERS still requests that review.
+approve the owner's own pull requests). This list and the owner's review of every pull request before
+merging take their place; CODEOWNERS still requests that review.
 
 Packages are checked once. A version is downloaded and checked when it is new: not listed with
 the same address, hash, size, key, name and network targets in the catalog published last (whose
@@ -124,13 +130,17 @@ That stays safe, because Kalzit checks the SHA-256 and the signature of every pa
 from the catalog and refuses one that differs; such a version simply fails to install until it is
 revoked. A version that is changed in the registry is checked again.
 
+A new catalog never goes back behind the published one: the build refuses an index that lacks one of
+its versions or revocations or whose sequence is not higher. Only the current head of main is
+published.
+
 To check locally before you open the pull request (needs Rust):
 
 ```sh
 cargo build --release --manifest-path tools/registry/Cargo.toml
 tools/registry/target/release/kalzit-registry fetch-list   # without --previous: every version that is not revoked
-# download each listed package into packages/<sha256>, then:
-tools/registry/target/release/kalzit-registry check --packages packages
+# download each listed package into ../kalzit-packages/<sha256>, then:
+tools/registry/target/release/kalzit-registry check --packages ../kalzit-packages
 ```
 
 ## Updates, key changes and revocations
@@ -147,28 +157,36 @@ tools/registry/target/release/kalzit-registry check --packages packages
 The catalog is signed with an Ed25519 key of its own, which exists only in the `catalog-signing`
 environment of this repository. Only the owner creates and handles it.
 
-1. Create the key on a trusted machine with `kalzit-sign` from a checkout of MouseWerk/Kalzit
-   (the same tool and format as the release key: 32 bytes in base64 in a file only you can read):
+1. Create the key on a trusted machine: an Ed25519 key whose 32 secret bytes, in base64, become the
+   environment secret `KALZIT_CATALOG_SIGNING_KEY`. `openssl genpkey -algorithm ed25519` makes
+   one (the last 32 bytes of its DER form), and so does Kalzit's `kalzit-sign keygen`. Never let
+   it pass through a chat, a log or an unencrypted file.
+2. Keep one encrypted backup offline, with its passphrase somewhere else. Without a backup, a lost
+   secret means a rotation (below).
+3. Add the public key (32 bytes in base64, one line) as `keys/catalog.pub` in a pull request. The
+   signing job refuses a secret that does not belong to this key.
+4. After the merge, read the summary of the waiting run of the Publish workflow (its `build` job lists
+   the new versions and what else changed since the last publication) and approve it. The catalog is then at
+   `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`.
+5. The Kalzit website shows a catalog only when it is signed with the key pinned there
+   (`src/config/store-pin.ts` in its repository). Pin it now, and again after a rotation.
 
-   ```sh
-   cargo run --release -p kalzit-release --bin kalzit-sign -- keygen --out catalog-signing.key
-   ```
+The index is valid for 30 days. The workflow runs every Monday and after each merge, and waits for the
+owner's approval; a newer run replaces one that still waits. A Monday run ends by itself when nothing
+was merged since the last publication and the catalog is valid for more than 14 days. The Catalog expiry workflow
+fails, and so sends a mail, when fewer than 10 days remain. Without an approval for 30 days, Kalzit
+offers nothing from the catalog until the next one. GitHub turns scheduled workflows off after 60 days
+without activity in the repository and sends a mail before; turn them on again under Actions.
 
-   It prints the public key and its key id (the hint about the release secret does not apply here).
-2. Store it straight from the file as the environment secret:
+To read the catalog in Kalzit 0.9.0: **Administration** > **Server** > **Plugins** > **Signature and
+trust**, **Add key** with this public key (compare the key id), then **Allow for the catalog…**. On
+the **Catalog** tab enter the address above and turn on **Use the catalog**. Kalzit's own plugins
+(`dev.kalzit.*`) are signed with Kalzit's built-in plugin key; a community plugin installs once
+its publisher key from `publishers/` is trusted the same way, without allowing it for the catalog.
 
-   ```sh
-   gh secret set KALZIT_CATALOG_SIGNING_KEY --env catalog-signing --repo MouseWerk/kalzit-plugins < catalog-signing.key
-   ```
-
-   Keep an encrypted offline copy, then delete the file.
-3. Add the public key (the base64 line `keygen` printed) as `keys/catalog.pub` in a pull request.
-   The signing job refuses a secret that does not belong to this key.
-4. In Kalzit: Administration, Plugins, Signature and trust, Add key with this public key (check
-   the key id), then Allow for the catalog. In the Catalog tab enter
-   `https://mousewerk.github.io/kalzit-plugins/catalog.json` as the address, switch it on and load
-   it. Kalzit's own plugins (`dev.kalzit.*`) are signed with Kalzit's compiled plugin key; a
-   community plugin installs once its publisher key from `publishers/` is trusted the same way.
+The catalog key signs the list and the store data of the website only; no plugin is ever signed with it. Later versions of Kalzit have the
+public key built in and need no key step. They never count it for plugins, also where it was added by
+hand for 0.9.0; the entry can then be removed.
 
 Once `keys/catalog.pub` exists, CI refuses a pull request that changes or removes it, with one
 exception, a rotation (after a suspected leak, or on schedule):
@@ -191,6 +209,10 @@ exception, a rotation (after a suspected leak, or on schedule):
    key is still accepted for the published catalog (as the record of checked packages) only for an
    index published before the end of the rotation's `date`; after that, an index signed with it
    counts as no record, and every version is checked again.
-3. Every Kalzit that reads the catalog has pinned the old key for its address: administrators add
-   and allow the new key, then confirm the key change when Kalzit refreshes the catalog. After a
-   leak, also take back the old key there.
+3. In Kalzit, change `COMPILED_CATALOG_KEYS` (`server/src/plugins/catalog.rs`). On a planned rotation
+   the old key stays next to the new one until servers have updated. After a leak only the new key
+   stays, and the old one moves to `RETIRED_CATALOG_KEYS` at once, so it counts for nothing any more.
+4. Every Kalzit that reads the catalog has pinned the old key for its address: administrators confirm
+   the key change when Kalzit refreshes the catalog. On 0.9.0 they first add and allow the new key
+   and, after a leak, remove the old one. Later versions know the new key with their update; after a
+   leak, administrators turn the catalog off until they have updated.

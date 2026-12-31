@@ -3,22 +3,26 @@
 //! ```text
 //! kalzit-registry fetch-list [--root .] [--previous <dir>]
 //! kalzit-registry check [--root .] [--base <dir>] [--previous <dir>] [--packages <dir>]
-//! kalzit-registry build [--root .] --packages <dir> --out <dir> --site-url <https url> [--previous <dir>] [--now <unix secs>]
-//! kalzit-registry verify-catalog --index <file> --signature <file> --public-key-file <file> [--now <unix secs>]
+//! kalzit-registry build [--root .] --packages <dir> --out <dir> --site-url <https url> [--previous <dir>] [--commit <sha>] [--now <unix secs>]
+//! kalzit-registry verify-catalog --site <dir> --public-key-file <file> [--previous <dir>] [--now <unix secs>]
 //! ```
 //!
 //! Packages are checked once: a version is downloaded and checked when it is neither revoked nor
 //! listed unchanged in the last published catalog. `--previous` is a directory with that catalog
-//! as published (`catalog.json`, `catalog.json.sig`, `store.json`; missing files mean nothing was
-//! published yet); it counts only when its signature verifies with the catalog key. Versions it
+//! as published (`catalog.json` and `store.json`, each with its `.sig`; missing files mean nothing
+//! was published yet); it counts only when its signature verifies with the catalog key. Versions it
 //! lists keep their recorded SHA-256 and size without a new download, so a release asset that
 //! later disappears does not stop publishing (CONTRIBUTING.md, "What CI checks").
 //!
 //! `fetch-list` prints `<sha256> <size> <url>` per package to download. `check` checks the
 //! registry files, the rules against `--base` (a checkout of main), and the downloaded packages
 //! (`<packages>/<sha256>`). `build` checks everything and writes the catalog index, the store
-//! data, the screenshots and the publisher keys into `--out`. `verify-catalog` checks a signed
-//! index the way Kalzit does before the site is published.
+//! data (with `--commit`, the commit it was built from), the screenshots and the publisher keys into
+//! `--out`. `verify-catalog` checks a signed site before it is published: the index the way Kalzit
+//! does, and the store data the way the website does.
+//!
+//! Both refuse to go back behind the published catalog (`follows`): a new index keeps every version
+//! and every revocation the published one lists, and its sequence is higher.
 
 mod package;
 mod registry;
@@ -39,10 +43,13 @@ use sha2::{Digest, Sha256};
 use crate::registry::{CATEGORIES, Problems, Registry, VersionEntry, revocations_of};
 
 /// How long a published index stays valid. Kalzit takes at most 31 days; the publish workflow
-/// runs at least twice a month, so a missed run leaves time.
+/// runs every week, so three missed runs in a row leave the catalog valid.
 const VALIDITY_SECS: u64 = 30 * 24 * 3600;
 
-const REGISTRY_URL: &str = "https://github.com/MouseWerk/kalzit-plugins";
+/// The context line of the store data's signature; the signer and the website know it too.
+const STORE_CONTEXT: &[u8] = b"kalzit-plugin-store-v1\n";
+
+const REGISTRY_URL: &str = "https://github.com/Kalzit-dev/kalzit-plugins";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -125,11 +132,11 @@ fn run(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "build" => {
-            let o = Options::parse(rest, &["root", "packages", "out", "site-url", "previous", "now"])?;
+            let o = Options::parse(rest, &["root", "packages", "out", "site-url", "previous", "commit", "now"])?;
             build(&o)
         }
         "verify-catalog" => {
-            let o = Options::parse(rest, &["index", "signature", "public-key-file", "now"])?;
+            let o = Options::parse(rest, &["site", "public-key-file", "previous", "now"])?;
             verify_catalog(&o)
         }
         other => Err(format!("unknown command {other}; {usage}")),
@@ -201,6 +208,7 @@ fn entry_for(registry: &Registry, id: &str, v: &VersionEntry) -> CatalogEntry {
         description: Some(f.description.en.clone()),
         publisher: Some(f.author.clone()),
         network: v.network.clone(),
+        categories: vec![f.category.clone()],
     }
 }
 
@@ -258,13 +266,7 @@ impl Previous {
         );
         let entries = parsed.plugins.into_iter().map(|e| ((e.id.clone(), e.version.clone()), e)).collect();
         let mut extras = BTreeMap::new();
-        // The store data counts only when it belongs to exactly this index.
-        let index_sha = hex::encode(Sha256::digest(&index));
-        if let Ok(store) = std::fs::read(dir.join("store.json"))
-            .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string()))
-            && store["catalog"]["sha256"].as_str() == Some(index_sha.as_str())
-        {
+        if let Ok(store) = signed_store(dir, &index, &key) {
             for v in store["plugins"].as_array().into_iter().flatten().flat_map(|p| p["versions"].as_array()).flatten()
             {
                 if let Some(sha) = v["sha256"].as_str() {
@@ -294,6 +296,51 @@ impl Previous {
                 && p.network == entry.network
         })
     }
+}
+
+/// The catalog published last, to compare a new index with; `None` when nothing was published yet.
+/// Unlike [`Previous`], it is never set aside: one that does not verify with the catalog key or a
+/// former one stops the publication.
+fn published(dir: Option<&str>, keys: &[String]) -> Result<Option<CatalogIndex>, String> {
+    let Some(dir) = dir.map(Path::new) else { return Ok(None) };
+    let path = dir.join("catalog.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let index = std::fs::read(&path).map_err(|e| format!("the published catalog: {e}"))?;
+    let sig = std::fs::read(dir.join("catalog.json.sig")).map_err(|e| format!("the published signature: {e}"))?;
+    let key = keys
+        .iter()
+        .filter_map(|k| kalzit_plugin_tool::public_key(k).ok())
+        .find(|key| verify_signature(&index, &sig, key).is_ok())
+        .ok_or("the published catalog is not signed with a key of this registry; find out why before publishing")?;
+    // It names the commit published last, which the workflow compares main with.
+    signed_store(dir, &index, &key).map_err(|e| format!("the published store data: {e}"))?;
+    serde_json::from_slice(&index).map(Some).map_err(|e| format!("the published catalog: {e}"))
+}
+
+/// Refuses an index that goes back behind the published one: without one of its versions or
+/// revocations, with another package for a version, or with a sequence that is not higher.
+fn follows(new: &CatalogIndex, old: &CatalogIndex) -> Result<(), String> {
+    let mut problems = Problems::default();
+    if new.sequence <= old.sequence {
+        problems.add(format!("the sequence {} is not higher than the published {}", new.sequence, old.sequence));
+    }
+    for o in &old.plugins {
+        match new.plugins.iter().find(|n| n.id == o.id && n.version == o.version) {
+            None => problems.add(format!("{} {} is published and missing in the new index", o.id, o.version)),
+            Some(n) if n.sha256 != o.sha256 || n.key_id != o.key_id => {
+                problems.add(format!("{} {} is published with another package", o.id, o.version))
+            }
+            Some(_) => {}
+        }
+    }
+    for o in &old.revoked {
+        if !new.revoked.iter().any(|n| n.id == o.id && n.versions == o.versions) {
+            problems.add(format!("the published revocation of {} {} is missing in the new index", o.id, o.versions));
+        }
+    }
+    if problems.is_empty() { Ok(()) } else { Err(fail(problems)) }
 }
 
 /// The versions to download and check: neither revoked nor carried over from the published
@@ -401,6 +448,13 @@ fn build(o: &Options) -> Result<(), String> {
         extras.entry(sha.clone()).or_insert_with(|| extra.clone());
     }
     let (index, bytes) = index_bytes(&registry, now)?;
+    if let Some(old) = published(o.get("previous"), &registry.known_catalog_keys())? {
+        follows(&index, &old)?;
+    }
+    let commit = o.get("commit");
+    if commit.is_some_and(|c| c.len() != 40 || !c.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err("--commit is a full commit id".into());
+    }
     write(&out.join("catalog.json"), &bytes)?;
 
     let catalog_key = match &registry.catalog_key {
@@ -475,6 +529,7 @@ fn build(o: &Options) -> Result<(), String> {
     let store = json!({
         "format": 1,
         "generatedAt": now,
+        "commit": commit,
         "registry": REGISTRY_URL,
         "contributing": format!("{REGISTRY_URL}/blob/main/CONTRIBUTING.md"),
         "catalog": {
@@ -505,13 +560,33 @@ fn landing(site: &str) -> String {
         "<!doctype html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><meta name=\"viewport\" \
          content=\"width=device-width, initial-scale=1\"><title>Kalzit plugin catalog</title></head>\n<body>\n\
          <h1>Kalzit plugin catalog</h1>\n<p>The signed plugin catalog for Kalzit. Enter this address as the \
-         catalog address in Kalzit (Administration, Plugins, Catalog):</p>\n<p><code>{site}/catalog.json</code></p>\n\
+         catalog address in Kalzit (Administration &gt; Server &gt; Plugins &gt; Catalog):</p>\n<p><code>{site}/catalog.json</code></p>\n\
          <p>Submissions, review and revocations: <a href=\"{REGISTRY_URL}\">{REGISTRY_URL}</a>.</p>\n</body>\n</html>\n"
     )
 }
 
-/// Checks a detached catalog signature (`{ "keyId", "signature" }`) over `index` with `key`.
+/// `store.json` of a published or built site, once `store.json.sig` verified with `key` and it
+/// belongs to exactly this index.
+fn signed_store(dir: &Path, index: &[u8], key: &VerifyingKey) -> Result<Value, String> {
+    let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
+    let bytes = read("store.json")?;
+    let message = [STORE_CONTEXT, &bytes].concat();
+    detached(&read("store.json.sig")?, key, |signature| key.verify_strict(&message, signature).is_ok())?;
+    let store: Value = serde_json::from_slice(&bytes).map_err(|e| format!("store.json: {e}"))?;
+    if store["catalog"]["sha256"].as_str() != Some(hex::encode(Sha256::digest(index)).as_str()) {
+        return Err("store.json belongs to another catalog".into());
+    }
+    Ok(store)
+}
+
+/// Checks a detached catalog signature over `index` with `key`.
 fn verify_signature(index: &[u8], sig_bytes: &[u8], key: &VerifyingKey) -> Result<String, String> {
+    detached(sig_bytes, key, |signature| signing::verify_catalog(key, index, signature))
+}
+
+/// Reads a signature file (`{ "keyId", "signature" }`) made with `key` and answers its key id once
+/// `verifies` takes the signature.
+fn detached(sig_bytes: &[u8], key: &VerifyingKey, verifies: impl Fn(&Signature) -> bool) -> Result<String, String> {
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct Detached {
@@ -524,20 +599,129 @@ fn verify_signature(index: &[u8], sig_bytes: &[u8], key: &VerifyingKey) -> Resul
     }
     let raw = BASE64.decode(sig.signature.trim()).map_err(|_| "the signature is not base64")?;
     let signature = Signature::from_slice(&raw).map_err(|_| "the signature is not 64 bytes")?;
-    if !signing::verify_catalog(key, index, &signature) {
-        return Err("the catalog signature does not verify".into());
+    if !verifies(&signature) {
+        return Err("the signature does not verify".into());
     }
     Ok(sig.key_id)
 }
 
 fn verify_catalog(o: &Options) -> Result<(), String> {
-    let index = std::fs::read(o.required("index")?).map_err(|e| e.to_string())?;
-    let sig_bytes = std::fs::read(o.required("signature")?).map_err(|e| e.to_string())?;
+    let site = Path::new(o.required("site")?);
+    let index = std::fs::read(site.join("catalog.json")).map_err(|e| format!("catalog.json: {e}"))?;
+    let sig_bytes = std::fs::read(site.join("catalog.json.sig")).map_err(|e| format!("catalog.json.sig: {e}"))?;
     let key_text = std::fs::read_to_string(o.required("public-key-file")?).map_err(|e| e.to_string())?;
     let key = kalzit_plugin_tool::public_key(key_text.trim())?;
     let key_id = verify_signature(&index, &sig_bytes, &key)?;
     let parsed = catalog::parse_index(&index, &key, &Accepted::default(), o.now()?)
         .map_err(|e| format!("Kalzit would refuse the index: {e} ({})", e.code()))?;
+    signed_store(site, &index, &key)?;
+    // The former keys stand next to the current one (`keys/rotations.toml`).
+    let mut problems = Problems::default();
+    let keys_dir = Path::new(o.required("public-key-file")?).parent().unwrap_or(Path::new("."));
+    let mut keys = vec![key_text.trim().to_string()];
+    keys.extend(registry::rotations(&keys_dir.join("rotations.toml"), &mut problems).into_iter().map(|r| r.from));
+    if !problems.is_empty() {
+        return Err(fail(problems));
+    }
+    if let Some(old) = published(o.get("previous"), &keys)? {
+        follows(&parsed, &old)?;
+    }
     println!("catalog valid: sequence {}, {} entries, signed with key {key_id}", parsed.sequence, parsed.plugins.len());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kalzit_plugin_api::catalog::Revocation;
+
+    fn entry(id: &str, version: &str, sha256: &str) -> CatalogEntry {
+        CatalogEntry {
+            id: id.into(),
+            version: version.into(),
+            kind: "panel".into(),
+            name: "Hello".into(),
+            key_id: "581c30a0d8384cfd".into(),
+            url: "https://example.dev/x.zip".into(),
+            sha256: sha256.into(),
+            size: 1,
+            description: None,
+            publisher: None,
+            network: vec![],
+            categories: vec![],
+        }
+    }
+
+    fn index(sequence: u64, versions: &[&str], revoked: &[&str]) -> CatalogIndex {
+        CatalogIndex {
+            format: catalog::CATALOG_FORMAT,
+            sequence,
+            published_at: sequence,
+            expires_at: sequence + VALIDITY_SECS,
+            plugins: versions.iter().map(|v| entry("io.github.example.hello", v, "aa")).collect(),
+            revoked: revoked
+                .iter()
+                .map(|v| Revocation {
+                    id: "io.github.example.hello".into(),
+                    versions: (*v).into(),
+                    reason: "Withdrawn.".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_new_index_keeps_what_is_published() {
+        let old = index(10, &["1.0.0", "1.1.0"], &["=1.0.0"]);
+        assert_eq!(follows(&index(11, &["1.0.0", "1.1.0", "1.2.0"], &["=1.0.0", "=1.1.0"]), &old), Ok(()));
+        for (new, why) in [
+            (index(10, &["1.0.0", "1.1.0"], &["=1.0.0"]), "not higher"),
+            (index(9, &["1.0.0", "1.1.0"], &["=1.0.0"]), "not higher"),
+            (index(11, &["1.1.0"], &["=1.0.0"]), "1.0.0 is published and missing"),
+            (index(11, &["1.0.0", "1.1.0"], &[]), "revocation of io.github.example.hello =1.0.0"),
+            (index(11, &["1.0.0", "1.1.0"], &["=1.1.0"]), "revocation of io.github.example.hello =1.0.0"),
+        ] {
+            let e = follows(&new, &old).unwrap_err();
+            assert!(e.contains(why), "{e}");
+        }
+        let mut other = index(11, &["1.0.0", "1.1.0"], &["=1.0.0"]);
+        other.plugins[0].sha256 = "bb".into();
+        assert!(follows(&other, &old).unwrap_err().contains("another package"));
+    }
+
+    #[test]
+    fn a_published_catalog_must_carry_a_known_signature() {
+        let dir = std::env::temp_dir().join(format!("kalzit-registry-published-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = dir.to_str();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let public = BASE64.encode(key.verifying_key().as_bytes());
+        assert!(matches!(published(at, std::slice::from_ref(&public)), Ok(None)), "nothing published yet");
+
+        let bytes = serde_json::to_vec(&index(10, &["1.0.0"], &[])).unwrap();
+        std::fs::write(dir.join("catalog.json"), &bytes).unwrap();
+        assert!(published(at, std::slice::from_ref(&public)).is_err(), "no signature");
+        let sign = |name: &str, message: &[u8]| {
+            let signature = ed25519_dalek::Signer::sign(&key, message);
+            let id = signing::key_id(&key.verifying_key());
+            let sig = json!({ "keyId": id, "signature": BASE64.encode(signature.to_bytes()) });
+            std::fs::write(dir.join(name), sig.to_string()).unwrap();
+        };
+        sign("catalog.json.sig", &signing::catalog_message(&bytes));
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("store.json"), "no store data");
+        let store = |sha: &str| json!({ "catalog": { "sha256": sha } }).to_string();
+        let other = store("aa");
+        std::fs::write(dir.join("store.json"), &other).unwrap();
+        sign("store.json.sig", &[STORE_CONTEXT, other.as_bytes()].concat());
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("another catalog"));
+        let own = store(&hex::encode(Sha256::digest(&bytes)));
+        std::fs::write(dir.join("store.json"), &own).unwrap();
+        // A signature in the catalog's context does not count for the store data.
+        sign("store.json.sig", &signing::catalog_message(own.as_bytes()));
+        assert!(published(at, std::slice::from_ref(&public)).unwrap_err().contains("does not verify"));
+        sign("store.json.sig", &[STORE_CONTEXT, own.as_bytes()].concat());
+        assert_eq!(published(at, std::slice::from_ref(&public)).unwrap().unwrap().sequence, 10);
+        assert!(published(at, &[registry::KALZIT_PLUGIN_KEYS[0].to_string()]).is_err(), "another key");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

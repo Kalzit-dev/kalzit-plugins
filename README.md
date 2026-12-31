@@ -1,11 +1,11 @@
 # Kalzit plugins
 
-The registry of community plugins for [Kalzit](https://github.com/MouseWerk/Kalzit) and the
+The registry of community plugins for [Kalzit](https://github.com/Kalzit-dev/Kalzit) and the
 source of the signed plugin catalog that Kalzit reads.
 
-**Catalog address for Kalzit:** `https://mousewerk.github.io/kalzit-plugins/catalog.json`
-(Administration, Plugins, Catalog). The signature is next to it at the same address with `.sig`
-appended.
+**Catalog address for Kalzit:** `https://kalzit-dev.github.io/kalzit-plugins/catalog.json`
+(Administration > Server > Plugins > Catalog). The signature is next to it at the same address with
+`.sig` appended. It answers once the first catalog is signed (CONTRIBUTING.md, "Catalog key").
 
 - Submitting a plugin: [CONTRIBUTING.md](CONTRIBUTING.md).
 - Plugins stay in their authors' repositories; `plugins/<id>/plugin.toml` points at their releases.
@@ -28,16 +28,19 @@ appended.
 | `tools/registry` | `kalzit-registry`: the checks and the catalog build, with Kalzit's own plugin crates. |
 | `signer` | `kalzit-catalog-signer`: the only code built next to the catalog key. |
 | `.github/workflows/ci.yml` | Checks for every pull request, read-only and without secrets. |
-| `.github/workflows/review.yml` | Owner-attention flags for every pull request, from main's own workflow and tool. |
+| `.github/workflows/review.yml` | Lists what a pull request changes outside `plugins/<id>/`, from main's own workflow. |
 | `.github/workflows/publish.yml` | Builds, signs and publishes the catalog from main to GitHub Pages. |
+| `.github/workflows/expiry.yml` | Reminds the owner when the published catalog expires within 10 days. |
+| `.github/scripts` | What the workflows share, and its tests. |
 
 ## What is published
 
-On GitHub Pages, from main after each merge and twice a month (an index is valid for 30 days):
+On GitHub Pages, from main after each merge and again before it expires (an index is valid for 30 days):
 
 - `catalog.json` and `catalog.json.sig`: the index in Kalzit's catalog format 1, signed in
   Kalzit's catalog context;
-- `store.json`: the store data the Kalzit website builds its plugin pages from;
+- `store.json` and `store.json.sig`: the store data the Kalzit website builds its plugin pages from,
+  signed with the same key in a context of its own;
 - `screenshots/<id>/...` and `publishers/<name>.pub`.
 
 License: AGPL-3.0-only.

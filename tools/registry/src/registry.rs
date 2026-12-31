@@ -12,10 +12,21 @@ use kalzit_plugin_api::catalog::Revocation;
 use kalzit_plugin_api::signing::key_id;
 use serde::Deserialize;
 
-/// The store's categories, in the order the website lists them.
-pub const CATEGORIES: &[&str] = &["databases", "metrics-and-logs", "files-and-apis", "visualization", "utilities"];
+/// The store's categories, in the order the website lists them: the ones Kalzit's catalog tab
+/// names (ui/src/features/plugins/CatalogTab.tsx, `CATEGORY_NAMES`).
+pub const CATEGORIES: &[&str] = &[
+    "databases",
+    "metrics-and-logs",
+    "cloud-and-saas",
+    "files-and-apis",
+    "visualization",
+    "charts",
+    "maps",
+    "tables-and-text",
+    "utilities",
+];
 
-/// Kalzit's own plugin public keys (MouseWerk/Kalzit server/src/plugins/package.rs,
+/// Kalzit's own plugin public keys (Kalzit-dev/Kalzit server/src/plugins/package.rs,
 /// `COMPILED_KALZIT_KEYS`): ids under `io.kalzit.` and `dev.kalzit.` need one of them.
 pub const KALZIT_PLUGIN_KEYS: &[&str] =
     &["6RZV2LeoOy9gDyW7Izi8OXRoDbMjsWQ3FiZabeC4D6c=", "t0SLQ6UM+XNRoqJJai/6aSx8t8ITdjIz3uL7tuv0gh8="];
@@ -25,6 +36,25 @@ pub const MAX_TEXT_CHARS: usize = kalzit_plugin_api::catalog::MAX_TEXT_CHARS;
 
 /// Largest package Kalzit downloads from the catalog.
 pub const MAX_PACKAGE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Everything that belongs at the top of the repository. Anything else is refused, so that no file
+/// there can influence how the tools are built or run.
+pub const TOP_LEVEL: &[&str] = &[
+    ".git",
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "README.md",
+    "keys",
+    "plugins",
+    "publishers",
+    "revocations.toml",
+    "rustfmt.toml",
+    "signer",
+    "tools",
+];
 
 pub const MAX_SCREENSHOTS: usize = 8;
 pub const MAX_SCREENSHOT_BYTES: u64 = 1024 * 1024;
@@ -179,9 +209,10 @@ pub fn plain_text(text: &str, max: usize) -> bool {
         && !text.chars().any(|c| c.is_control() || is_bidi_control(c))
 }
 
-/// Characters that reorder how text is shown (as `kalzit_plugin_api::manifest::is_bidi_control`).
+/// Characters that reorder how text is shown (as `kalzit_plugin_api::manifest::is_bidi_control`,
+/// and the Arabic letter mark).
 fn is_bidi_control(c: char) -> bool {
-    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}')
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
 }
 
 /// A plugin id as Kalzit's manifest accepts it (`kalzit_plugin_api::manifest::valid_id`).
@@ -378,6 +409,32 @@ pub fn revocations_of(entries: &[RevocationEntry]) -> Vec<Revocation> {
         .collect()
 }
 
+/// The recorded changes of the catalog key in `path`, oldest first; none without the file.
+pub fn rotations(path: &Path, problems: &mut Problems) -> Vec<Rotation> {
+    if !path.exists() && !is_link(path) {
+        return Vec::new();
+    }
+    match read_plain(path).and_then(|t| toml::from_str::<RotationsFile>(&t).map_err(|e| e.to_string())) {
+        Ok(f) => {
+            for r in &f.rotation {
+                let key_ok = |k: &str| kalzit_plugin_tool::public_key(k).is_ok() && k.len() == 44;
+                if !key_ok(&r.from)
+                    || !key_ok(&r.to)
+                    || days_from_civil(&r.date).is_none()
+                    || !plain_text(&r.reason, 280)
+                {
+                    problems.add("keys/rotations.toml: each rotation has from, to (base64 keys), date and reason");
+                }
+            }
+            f.rotation
+        }
+        Err(e) => {
+            problems.add(format!("keys/rotations.toml: {e}"));
+            Vec::new()
+        }
+    }
+}
+
 impl Registry {
     /// Reads and checks a registry checkout. `today` is the current day (days since 1970).
     pub fn load(root: &Path, today: i64, problems: &mut Problems) -> Registry {
@@ -396,11 +453,25 @@ impl Registry {
                 return registry;
             }
         }
+        registry.check_top_level(problems);
         registry.load_publishers(problems);
         registry.load_plugins(today, problems);
         registry.load_revocations(problems);
         registry.load_keys(problems);
         registry
+    }
+
+    fn check_top_level(&self, problems: &mut Problems) {
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            problems.add("the registry cannot be read");
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(|n| TOP_LEVEL.contains(&n)) {
+                problems.add(format!("{name:?}: not part of the registry; only {} belong here", TOP_LEVEL.join(", ")));
+            }
+        }
     }
 
     fn load_publishers(&mut self, problems: &mut Problems) {
@@ -535,8 +606,8 @@ impl Registry {
         if !CATEGORIES.contains(&f.category.as_str()) {
             bad(format!("category {} is not one of {}", f.category, CATEGORIES.join(", ")));
         }
-        if f.name.trim().is_empty() || f.name.chars().count() > 64 || f.name.chars().any(char::is_control) {
-            bad("name: 1 to 64 characters".into());
+        if !plain_text(&f.name, 64) {
+            bad("name: 1 to 64 characters, no control characters".into());
         }
         if !plain_text(&f.license, 64) {
             bad("license: an SPDX expression, such as MIT or Apache-2.0".into());
@@ -744,26 +815,7 @@ impl Registry {
                 Err(e) => problems.add(e),
             }
         }
-        let rot_path = dir.join("rotations.toml");
-        if rot_path.exists() || is_link(&rot_path) {
-            match read_plain(&rot_path).and_then(|t| toml::from_str::<RotationsFile>(&t).map_err(|e| e.to_string())) {
-                Ok(f) => {
-                    for r in &f.rotation {
-                        let key_ok = |k: &str| kalzit_plugin_tool::public_key(k).is_ok() && k.len() == 44;
-                        if !key_ok(&r.from)
-                            || !key_ok(&r.to)
-                            || days_from_civil(&r.date).is_none()
-                            || !plain_text(&r.reason, 280)
-                        {
-                            problems
-                                .add("keys/rotations.toml: each rotation has from, to (base64 keys), date and reason");
-                        }
-                    }
-                    self.rotations = f.rotation;
-                }
-                Err(e) => problems.add(format!("keys/rotations.toml: {e}")),
-            }
-        }
+        self.rotations = rotations(&dir.join("rotations.toml"), problems);
     }
 
     /// The rules between the base branch and this change: nothing published is changed or taken
@@ -807,9 +859,15 @@ impl Registry {
                 problems.add(format!("plugins/{id}: the kind of a published plugin does not change"));
             }
             if new.versions.len() < old.versions.len() || new.versions[..old.versions.len()] != old.versions[..] {
-                problems.add(format!(
-                    "plugins/{id}: published versions stay as they are; new versions are added at the end"
-                ));
+                // Without a catalog key nothing was ever signed or published, so an entry can
+                // still be corrected. From the change that adds the key on, versions are fixed.
+                if base.catalog_key.is_none() && self.catalog_key.is_none() {
+                    attention.push(format!("plugins/{id}: a version changes before the first catalog is published"));
+                } else {
+                    problems.add(format!(
+                        "plugins/{id}: published versions stay as they are; new versions are added at the end"
+                    ));
+                }
             }
             for (field, a, b) in [
                 ("name", Some(&old.name), Some(&new.name)),
@@ -898,6 +956,12 @@ impl Registry {
             keys.push((last.from.clone(), u64::try_from((day + 1) * 86_400).unwrap_or(0)));
         }
         keys
+    }
+
+    /// The catalog key and every former one, as the published catalog may still be signed with a
+    /// former key right after a rotation.
+    pub fn known_catalog_keys(&self) -> Vec<String> {
+        self.catalog_key.iter().cloned().chain(self.rotations.iter().map(|r| r.from.clone())).collect()
     }
 }
 
@@ -998,6 +1062,71 @@ mod tests {
             "https://github.com/a/b/releases/download/v1/x%zz",
         ] {
             assert_eq!(normalized_url(bad), None, "{bad}");
+        }
+    }
+
+    /// The registry of this repository, with the first plugin's first version changed.
+    fn with_changed_version(root: &Path) -> (Registry, Registry) {
+        let base = Registry::load(root, i64::MAX / 2, &mut Problems::default());
+        let mut changed = Registry::load(root, i64::MAX / 2, &mut Problems::default());
+        changed.plugins.values_mut().next().expect("a plugin").file.versions[0].size += 1;
+        (base, changed)
+    }
+
+    #[test]
+    fn versions_are_fixed_once_there_is_a_catalog_key() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let key = Some(KALZIT_PLUGIN_KEYS[0].to_string());
+        for (base_key, new_key, refused) in
+            [(None, None, false), (None, key.clone(), true), (key.clone(), key.clone(), true)]
+        {
+            let (mut base, mut changed) = with_changed_version(&root);
+            base.catalog_key = base_key;
+            changed.catalog_key = new_key;
+            let (mut problems, mut attention) = (Problems::default(), Vec::new());
+            changed.compare_with_base(&base, &mut problems, &mut attention);
+            assert_eq!(problems.0.iter().any(|p| p.contains("published versions stay")), refused, "{:?}", problems.0);
+            assert_eq!(attention.iter().any(|a| a.contains("before the first catalog")), !refused, "{attention:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_registrys_own_entries_are_taken() {
+        let dir = std::env::temp_dir().join(format!("kalzit-registry-top-{}", std::process::id()));
+        for name in ["plugins", "publishers", ".github", ".cargo"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        for name in ["README.md", "rust-toolchain.toml"] {
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let mut problems = Problems::default();
+        Registry::load(&dir, 0, &mut problems);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let refused: Vec<&String> = problems.0.iter().filter(|p| p.contains("not part of the registry")).collect();
+        assert_eq!(refused.len(), 2, "{refused:?}");
+        assert!([".cargo", "rust-toolchain.toml"].iter().all(|n| refused.iter().any(|p| p.contains(n))), "{refused:?}");
+    }
+
+    /// Every file of this repository belongs to it.
+    #[test]
+    fn this_repository_has_only_known_entries() {
+        let mut problems = Problems::default();
+        Registry::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."), i64::MAX / 2, &mut problems);
+        assert!(!problems.0.iter().any(|p| p.contains("not part of the registry")), "{:?}", problems.0);
+    }
+
+    #[test]
+    fn names_reorder_no_text() {
+        assert!(plain_text("Redis Größe", 64));
+        for bad in ["Redis\u{202E}x", "Redis\u{2066}", "Redis\u{061C}", "a\nb", " "] {
+            assert!(!plain_text(bad, 64), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn categories_are_ones_kalzit_takes() {
+        for c in CATEGORIES {
+            assert!(kalzit_plugin_api::catalog::valid_category(c), "{c}");
         }
     }
 
